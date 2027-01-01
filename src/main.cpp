@@ -1,0 +1,4135 @@
+// Orca 指挥台 — native Win32 panel (C++ / GDI, no runtime dependencies)
+#include "appearance.h"
+#include "orca.h"
+
+#include <windowsx.h>
+#include <shellapi.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <ctime>
+#include <cwchar>
+#include <map>
+#include <set>
+#include <string>
+#include <vector>
+
+using namespace orca;
+
+#ifndef FW_SEMIBOLD
+#define FW_SEMIBOLD 600
+#endif
+
+#define HEXC(v) RGB((BYTE)(((v) >> 16) & 0xFF), (BYTE)(((v) >> 8) & 0xFF), (BYTE)((v) & 0xFF))
+
+// =====================================================================
+// Data model
+// =====================================================================
+
+struct Bot {
+  std::wstring id;
+  std::wstring name;
+  std::wstring agent;
+  std::wstring env;  // L"local" or remote server name (e.g. "ldcsh")
+  bool paused = false;
+  bool self = false;
+  bool unread = false;
+  std::wstring status;       // working | waiting | idle | paused
+  std::wstring statusLabel;  // 干活中 | 等你回应 | 卡住了，等你 | 空闲 | 已暂停
+  long long lastActivityAt = 0;
+  bool hasNeeds = false;
+};
+
+struct NeedItem {
+  bool isAgent = false;
+  std::wstring key;     // unique across item/agent
+  std::wstring uid;
+  std::wstring botId;
+  std::wstring bot;
+  std::wstring env;
+  std::wstring title;
+  std::wstring question;
+  std::wstring number;  // item number (digits) or empty
+  std::wstring state;   // agent state for agent rows
+  std::wstring worktreeId;
+  std::wstring workspaceKind;
+  std::wstring sessionId;
+  long long updatedAt = 0;
+};
+
+struct ArchiveItem {
+  std::wstring key;  // "ar:" + env|uid (distinct from live item keys)
+  std::wstring uid;
+  std::wstring botId;
+  std::wstring bot;
+  std::wstring env;
+  std::wstring number;
+  std::wstring title;
+  std::wstring question;
+  std::wstring closeNote;
+  std::wstring status;  // needs_you | in_progress | waiting | planned | done | canceled
+  long long createdAt = 0;
+  long long updatedAt = 0;
+  long long closedAt = 0;
+};
+
+struct UnreadRow {
+  std::wstring key;  // env|worktreeId
+  std::wstring botId;
+  std::wstring bot;
+  std::wstring env;
+  std::wstring displayName;
+  std::wstring repo;
+  std::wstring preview;
+  std::wstring status;
+  std::wstring worktreeId;
+  std::wstring workspaceKind;
+  std::wstring sessionId;
+  long long lastActivityAt = 0;
+};
+
+struct BotBase {
+  std::wstring id, name, agent, env;
+  bool paused = false, self = false;
+};
+
+struct PsAgent {
+  std::wstring state;
+  long long updatedAt = 0;
+  long long stateStartedAt = 0;
+  std::wstring taskTitle, prompt, lastAssistantMessage, paneKey;
+  std::wstring orcaSessionId, agentType, conversationName, displayName;
+};
+
+struct PsRow {
+  std::wstring env;
+  std::wstring worktreeId, displayName, repo, branch, workspaceKind, bot;
+  bool botHome = false, unread = false, isArchived = false;
+  std::wstring sidebarStatus, status, preview, addressLine;
+  long long lastActivityAt = 0;
+  std::vector<PsAgent> agents;
+};
+
+struct WorkingAgent {
+  std::wstring key;
+  std::wstring title;
+  std::wstring agentType;
+  std::wstring sessionId;
+  std::wstring state;
+  long long startedAt = 0;
+  long long updatedAt = 0;
+};
+
+struct WorkingGroup {
+  std::wstring env, worktreeId, workspaceKind;
+  std::wstring displayName, repo, branch, bot, botId, addressLine;
+  bool botHome = false;
+  long long lastActivityAt = 0;
+  std::vector<WorkingAgent> agents;
+};
+
+// =====================================================================
+// Shared state between poll threads and the UI thread
+// =====================================================================
+
+static const UINT WM_APP_REFRESH = WM_APP + 1;
+static const UINT WM_APP_TOAST = WM_APP + 2;
+static const UINT WM_APP_OPEN_DONE = WM_APP + 3;
+static const UINT WM_APP_APPBAR = WM_APP + 4;
+static const UINT WM_APP_DOCKFIX = WM_APP + 5;
+static HWND g_hwnd = nullptr;
+
+struct SharedState {
+  std::vector<Bot> bots;
+  std::vector<NeedItem> itemNeeds;
+  std::vector<NeedItem> agentNeeds;
+  std::vector<UnreadRow> unread;
+  std::vector<WorkingGroup> workingGroups;
+  std::map<std::wstring, std::wstring> chatPreview;  // env|bot -> preview
+  std::vector<ArchiveItem> archive;
+  bool archiveLoaded = false;
+  std::vector<std::pair<std::wstring, bool>> envHealth;  // env -> poll ok
+  std::wstring fastError, slowError, archiveError;
+  long long updatedFast = 0, updatedSlow = 0, updatedArchive = 0;
+};
+
+static SRWLOCK g_stateLock = SRWLOCK_INIT;
+static SharedState G;
+
+static SRWLOCK g_wakeLock = SRWLOCK_INIT;
+static CONDITION_VARIABLE g_wakeCv = CONDITION_VARIABLE_INIT;
+static bool g_wakeFast = false, g_wakeSlow = false, g_wakeArchive = false, g_stop = false;
+
+// kind: 0 = fast, 1 = slow, 2 = archive
+static void waitCycle(int kind, DWORD ms) {
+  AcquireSRWLockExclusive(&g_wakeLock);
+  ULONGLONG start = GetTickCount64();
+  for (;;) {
+    if (g_stop) break;
+    bool woken = kind == 0 ? g_wakeFast : (kind == 1 ? g_wakeSlow : g_wakeArchive);
+    if (woken) {
+      if (kind == 0) g_wakeFast = false;
+      else if (kind == 1) g_wakeSlow = false;
+      else g_wakeArchive = false;
+      break;
+    }
+    ULONGLONG elapsed = GetTickCount64() - start;
+    if (elapsed >= ms) break;
+    SleepConditionVariableSRW(&g_wakeCv, &g_wakeLock, (DWORD)(ms - elapsed), 0);
+  }
+  ReleaseSRWLockExclusive(&g_wakeLock);
+}
+
+static void wakeAll() {
+  AcquireSRWLockExclusive(&g_wakeLock);
+  g_wakeFast = true;
+  g_wakeSlow = true;
+  g_wakeArchive = true;
+  ReleaseSRWLockExclusive(&g_wakeLock);
+  WakeAllConditionVariable(&g_wakeCv);
+}
+
+struct TaskCall {
+  void (*run)(void*, int);
+  void* ctx;
+  int index;
+};
+
+static DWORD WINAPI taskThunk(LPVOID p) {
+  TaskCall* c = (TaskCall*)p;
+  c->run(c->ctx, c->index);
+  return 0;
+}
+
+template <typename F>
+static void runParallel(int n, F fn) {
+  if (n <= 0) return;
+  struct Holder { F fn; };
+  Holder holder{fn};
+  auto runner = [](void* ctx, int i) { (*(Holder*)ctx).fn(i); };
+  int done = 0;
+  while (done < n) {
+    int batch = n - done;
+    if (batch > 48) batch = 48;
+    std::vector<TaskCall> calls((size_t)batch);
+    std::vector<HANDLE> hs((size_t)batch, nullptr);
+    for (int k = 0; k < batch; k++) {
+      calls[(size_t)k] = {runner, &holder, done + k};
+      hs[(size_t)k] = CreateThread(nullptr, 0, taskThunk, &calls[(size_t)k], 0, nullptr);
+    }
+    for (int k = 0; k < batch; k++) {
+      if (hs[(size_t)k]) {
+        WaitForSingleObject(hs[(size_t)k], INFINITE);
+        CloseHandle(hs[(size_t)k]);
+      } else {
+        holder.fn(done + k);
+      }
+    }
+    done += batch;
+  }
+}
+
+// =====================================================================
+// JSON parsing into data model
+// =====================================================================
+
+static bool parseBotList(const std::wstring& out, std::vector<BotBase>& bots, std::wstring& err) {
+  JValue res;
+  if (!parseCliEnvelope(out, res, err)) return false;
+  bots.clear();
+  const JValue* arr = res.get(L"bots");
+  if (arr && arr->type == JValue::Array) {
+    for (const auto& jb : arr->arr) {
+      if (jb.type != JValue::Object) continue;
+      BotBase b;
+      b.id = jb.getStr(L"id");
+      b.name = jb.getStr(L"name");
+      b.agent = jb.getStr(L"agent");
+      b.paused = jb.getBool(L"paused");
+      b.self = jb.getBool(L"self");
+      b.env = L"local";
+      if (const JValue* srv = jb.get(L"server")) {
+        const std::wstring& on = srv->getStr(L"on");
+        if (!on.empty()) b.env = on;
+      }
+      if (b.name.empty()) continue;
+      bots.push_back(std::move(b));
+    }
+  }
+  return true;
+}
+
+static bool parseWorktreesJson(const std::wstring& out, const std::wstring& env, std::vector<PsRow>& rows, std::wstring& err) {
+  JValue res;
+  if (!parseCliEnvelope(out, res, err)) return false;
+  rows.clear();
+  const JValue* arr = res.get(L"worktrees");
+  if (!arr || arr->type != JValue::Array) return true;
+  for (const auto& jw : arr->arr) {
+    if (jw.type != JValue::Object) continue;
+    PsRow w;
+    w.env = env;
+    w.worktreeId = jw.getStr(L"worktreeId");
+    w.displayName = jw.getStr(L"displayName");
+    w.repo = jw.getStr(L"repo");
+    w.branch = jw.getStr(L"branch");
+    w.workspaceKind = jw.getStr(L"workspaceKind");
+    w.bot = jw.getStr(L"bot");
+    w.botHome = jw.getBool(L"botHome");
+    w.unread = jw.getBool(L"unread");
+    w.isArchived = jw.getBool(L"isArchived");
+    w.sidebarStatus = jw.getStr(L"sidebarStatus");
+    w.status = jw.getStr(L"status");
+    w.preview = jw.getStr(L"preview");
+    w.lastActivityAt = (long long)jw.getNum(L"lastActivityAt", 0);
+    if (const JValue* addr = jw.get(L"address")) w.addressLine = addr->getStr(L"line");
+    if (const JValue* ags = jw.get(L"agents"); ags && ags->type == JValue::Array) {
+      for (const auto& ja : ags->arr) {
+        if (ja.type != JValue::Object) continue;
+        PsAgent a;
+        a.state = ja.getStr(L"state");
+        a.updatedAt = (long long)ja.getNum(L"updatedAt", 0);
+        a.stateStartedAt = (long long)ja.getNum(L"stateStartedAt", 0);
+        a.taskTitle = ja.getStr(L"taskTitle");
+        a.prompt = ja.getStr(L"prompt");
+        a.lastAssistantMessage = ja.getStr(L"lastAssistantMessage");
+        a.paneKey = ja.getStr(L"paneKey");
+        a.orcaSessionId = ja.getStr(L"orcaSessionId");
+        a.agentType = ja.getStr(L"agentType");
+        a.conversationName = ja.getStr(L"conversationName");
+        a.displayName = ja.getStr(L"displayName");
+        w.agents.push_back(std::move(a));
+      }
+    }
+    rows.push_back(std::move(w));
+  }
+  return true;
+}
+
+static bool parseNeedsItems(const std::wstring& out, const Bot& bot, std::vector<NeedItem>& outItems, std::wstring& err) {
+  JValue res;
+  if (!parseCliEnvelope(out, res, err)) return false;
+  const JValue* arr = res.get(L"items");
+  if (!arr || arr->type != JValue::Array) return true;
+  for (const auto& ji : arr->arr) {
+    if (ji.type != JValue::Object) continue;
+    if (ji.getStr(L"status") != L"needs_you") continue;
+    NeedItem it;
+    it.isAgent = false;
+    it.env = bot.env;
+    it.bot = bot.name;
+    it.botId = bot.id;
+    it.uid = ji.getStr(L"uid");
+    double num = ji.getNum(L"number", 0);
+    if (num > 0) it.number = std::to_wstring((long long)num);
+    it.title = trim(ji.getStr(L"title"));
+    if (it.title.empty()) it.title = L"未命名条目";
+    if (const JValue* q = ji.get(L"question"); q && q->type == JValue::Object) {
+      it.question = firstLine(q->getStr(L"gist"));
+      if (it.question.empty()) it.question = firstLine(q->getStr(L"text"));
+    }
+    it.updatedAt = (long long)ji.getNum(L"updatedAt", ji.getNum(L"lastActivityAt", ji.getNum(L"createdAt", 0)));
+    if (it.uid.empty()) it.uid = std::to_wstring((long long)num);
+    it.key = bot.env + L"|item|" + it.uid;
+    outItems.push_back(std::move(it));
+  }
+  return true;
+}
+
+static bool parseArchiveItems(const std::wstring& out, const Bot& bot, std::vector<ArchiveItem>& outItems,
+                              std::wstring& err) {
+  JValue res;
+  if (!parseCliEnvelope(out, res, err)) return false;
+  const JValue* arr = res.get(L"items");
+  if (!arr || arr->type != JValue::Array) return true;
+  for (const auto& ji : arr->arr) {
+    if (ji.type != JValue::Object) continue;
+    ArchiveItem it;
+    it.status = ji.getStr(L"status");
+    if (it.status.empty()) continue;
+    it.env = bot.env;
+    it.bot = bot.name;
+    it.botId = bot.id;
+    it.uid = ji.getStr(L"uid");
+    double num = ji.getNum(L"number", 0);
+    if (num > 0) it.number = std::to_wstring((long long)num);
+    it.title = trim(ji.getStr(L"title"));
+    if (it.title.empty()) it.title = L"未命名条目";
+    it.closeNote = firstLine(ji.getStr(L"closeNote"));
+    if (const JValue* q = ji.get(L"question"); q && q->type == JValue::Object) {
+      it.question = firstLine(q->getStr(L"gist"));
+      if (it.question.empty()) it.question = firstLine(q->getStr(L"text"));
+    }
+    it.updatedAt = (long long)ji.getNum(L"updatedAt", ji.getNum(L"lastActivityAt", ji.getNum(L"createdAt", 0)));
+    it.closedAt = (long long)ji.getNum(L"closedAt", 0);
+    it.createdAt = (long long)ji.getNum(L"createdAt", 0);
+    if (it.uid.empty()) it.uid = std::to_wstring((long long)num);
+    it.key = bot.env + L"|" + it.uid;
+    outItems.push_back(std::move(it));
+  }
+  return true;
+}
+
+static bool parseChatPreview(const std::wstring& out, std::wstring& preview) {
+  JValue res;
+  std::wstring err;
+  if (!parseCliEnvelope(out, res, err)) return false;
+  const JValue* arr = res.get(L"chats");
+  if (!arr || arr->type != JValue::Array) return true;
+  const JValue* bestOpen = nullptr;
+  const JValue* bestAny = nullptr;
+  double bestOpenT = -1, bestAnyT = -1;
+  for (const auto& jc : arr->arr) {
+    if (jc.type != JValue::Object) continue;
+    bool closed = jc.getBool(L"closed");
+    double t = jc.getNum(L"lastActivityAt", 0);
+    bool open = false;
+    if (const JValue* lt = jc.get(L"lastTurn")) open = (lt->getStr(L"state") == L"open");
+    if (!closed && t > bestAnyT) { bestAnyT = t; bestAny = &jc; }
+    if (!closed && open && t > bestOpenT) { bestOpenT = t; bestOpen = &jc; }
+  }
+  const JValue* pick = bestOpen ? bestOpen : bestAny;
+  if (!pick) return true;
+  std::wstring s = firstLine(pick->getStr(L"lastSaid"));
+  if (s.empty()) s = firstLine(pick->getStr(L"lastAsked"));
+  if (s.empty()) s = firstLine(pick->getStr(L"title"));
+  preview = s;
+  return true;
+}
+
+static long long nowMs() { return nowEpochMs(); }
+
+// =====================================================================
+// Poll threads
+// =====================================================================
+
+static DWORD WINAPI fastPollThread(LPVOID) {
+  for (;;) {
+    {
+      AcquireSRWLockExclusive(&g_wakeLock);
+      bool stop = g_stop;
+      ReleaseSRWLockExclusive(&g_wakeLock);
+      if (stop) break;
+    }
+
+    std::vector<BotBase> base;
+    std::wstring err;
+    CliResult r = runOrca({L"bot", L"list", L"--json"}, 10000);
+    bool ok = false;
+    if (!r.ok) err = r.err.empty() ? L"无法运行 orca" : r.err;
+    else ok = parseBotList(r.out, base, err);
+
+    if (!ok) {
+      AcquireSRWLockExclusive(&g_stateLock);
+      G.bots.clear();
+      G.agentNeeds.clear();
+      G.unread.clear();
+      G.workingGroups.clear();
+      if (G.envHealth.empty()) G.envHealth.emplace_back(L"local", false);
+      for (auto& h : G.envHealth) h.second = false;
+      G.fastError = L"无法连接 Orca";
+      G.updatedFast = nowMs();
+      ReleaseSRWLockExclusive(&g_stateLock);
+      if (g_hwnd) PostMessageW(g_hwnd, WM_APP_REFRESH, 0, 0);
+      waitCycle(0, 3000);
+      continue;
+    }
+
+    std::vector<std::wstring> envs;
+    for (const auto& b : base) {
+      if (b.env == L"local") continue;
+      if (std::find(envs.begin(), envs.end(), b.env) == envs.end()) envs.push_back(b.env);
+    }
+
+    int n = 1 + (int)envs.size();
+    std::vector<std::vector<PsRow>> envRows((size_t)n);
+    std::vector<bool> envOk((size_t)n, false);
+    std::vector<std::wstring> envErr((size_t)n);
+
+    runParallel(n, [&](int idx) {
+      std::vector<std::wstring> args;
+      std::wstring env;
+      if (idx == 0) {
+        env = L"local";
+        args = {L"worktree", L"ps", L"--limit", L"200", L"--json"};
+      } else {
+        env = envs[(size_t)(idx - 1)];
+        args = {L"worktree", L"ps", L"--limit", L"200", L"--environment", env, L"--json"};
+      }
+      std::wstring e;
+      CliResult rr = runOrca(args, 12000);
+      if (!rr.ok) {
+        envErr[(size_t)idx] = rr.err.empty() ? L"无法运行 orca" : rr.err;
+        return;
+      }
+      if (!parseWorktreesJson(rr.out, env, envRows[(size_t)idx], e)) {
+        envErr[(size_t)idx] = e;
+        return;
+      }
+      envOk[(size_t)idx] = true;
+    });
+
+    std::map<std::wstring, std::wstring> botIdByKey;  // env|name -> id
+    for (const auto& b : base) botIdByKey[b.env + L"|" + b.name] = b.id;
+
+    auto envIndex = [&](const std::wstring& env) -> int {
+      if (env == L"local") return 0;
+      for (size_t i = 0; i < envs.size(); i++) {
+        if (envs[i] == env) return (int)i + 1;
+      }
+      return -1;
+    };
+
+    // Build bots
+    std::vector<Bot> bots;
+    bots.reserve(base.size());
+    for (const auto& bb : base) {
+      Bot b;
+      b.id = bb.id;
+      b.name = bb.name;
+      b.agent = bb.agent;
+      b.env = bb.env;
+      b.paused = bb.paused;
+      b.self = bb.self;
+      b.status = b.paused ? L"paused" : L"idle";
+      b.statusLabel = b.paused ? L"已暂停" : L"空闲";
+      int ei = envIndex(bb.env);
+      if (ei >= 0 && envOk[(size_t)ei]) {
+        const PsRow* match = nullptr;
+        for (const auto& w : envRows[(size_t)ei]) {
+          if (w.isArchived) continue;
+          if (w.bot == bb.name) { match = &w; break; }
+        }
+        if (!match) {
+          for (const auto& w : envRows[(size_t)ei]) {
+            if (w.isArchived) continue;
+            if (w.botHome && toLower(w.displayName) == toLower(bb.name)) { match = &w; break; }
+          }
+        }
+        if (match) {
+          bool hasWorking = false, hasWaiting = false, hasBlocked = false;
+          for (const auto& a : match->agents) {
+            if (a.state == L"working") hasWorking = true;
+            else if (a.state == L"blocked") { hasWaiting = true; hasBlocked = true; }
+            else if (a.state == L"waiting") hasWaiting = true;
+          }
+          if (b.paused) {
+            b.status = L"paused";
+            b.statusLabel = L"已暂停";
+          } else if (hasWorking || match->status == L"working") {
+            b.status = L"working";
+            b.statusLabel = L"干活中";
+          } else if (hasWaiting) {
+            b.status = L"waiting";
+            b.statusLabel = hasBlocked ? L"卡住了，等你" : L"等你回应";
+          } else {
+            b.status = L"idle";
+            b.statusLabel = L"空闲";
+          }
+          b.unread = match->unread;
+          b.lastActivityAt = match->lastActivityAt;
+        }
+      }
+      bots.push_back(std::move(b));
+    }
+
+    // Agent needs, unread rows and working groups across environments
+    std::vector<NeedItem> agentNeeds;
+    std::vector<UnreadRow> unread;
+    std::vector<WorkingGroup> workingGroups;
+    for (int ei = 0; ei < n; ei++) {
+      if (!envOk[(size_t)ei]) continue;
+      const std::wstring env = (ei == 0) ? L"local" : envs[(size_t)(ei - 1)];
+      for (const auto& w : envRows[(size_t)ei]) {
+        if (w.isArchived) continue;
+        std::wstring botName = w.bot;
+        std::wstring botId;
+        if (!botName.empty()) {
+          auto it = botIdByKey.find(env + L"|" + botName);
+          if (it != botIdByKey.end()) botId = it->second;
+        }
+        if (botName.empty() && w.botHome) {
+          for (const auto& bb : base) {
+            if (bb.env == env && toLower(bb.name) == toLower(w.displayName)) {
+              botName = bb.name;
+              botId = bb.id;
+              break;
+            }
+          }
+        }
+        std::wstring workspaceTitle = w.displayName;
+        if (workspaceTitle.empty()) {
+          workspaceTitle = (!w.branch.empty() && w.branch != L"HEAD") ? w.branch : (w.repo.empty() ? L"工作区" : w.repo);
+        }
+        // best chat session for precise local tab jumps
+        std::wstring bestSession;
+        long long bestScore = -1;
+        for (const auto& a : w.agents) {
+          if (a.orcaSessionId.empty()) continue;
+          long long score = a.updatedAt;
+          if (a.state == L"working") score += (1LL << 50);
+          if (a.state == L"blocked" || a.state == L"waiting") score += (1LL << 49);
+          if (score > bestScore) {
+            bestScore = score;
+            bestSession = a.orcaSessionId;
+          }
+        }
+
+        for (size_t j = 0; j < w.agents.size(); j++) {
+          const auto& a = w.agents[j];
+          if (a.state != L"blocked" && a.state != L"waiting") continue;
+          NeedItem it;
+          it.isAgent = true;
+          it.env = env;
+          it.bot = botName;
+          it.botId = botId;
+          it.state = a.state;
+          it.title = workspaceTitle;
+          it.question = firstLine(a.taskTitle);
+          if (it.question.empty()) it.question = firstLine(a.prompt);
+          if (it.question.empty()) it.question = firstLine(a.lastAssistantMessage);
+          it.uid = w.worktreeId + L"#agent#" + std::to_wstring(j);
+          it.key = env + L"|agent|" + it.uid;
+          it.worktreeId = w.worktreeId;
+          it.workspaceKind = w.workspaceKind;
+          it.sessionId = a.orcaSessionId;
+          it.updatedAt = a.updatedAt ? a.updatedAt : (a.stateStartedAt ? a.stateStartedAt : w.lastActivityAt);
+          agentNeeds.push_back(std::move(it));
+        }
+        if (w.unread) {
+          UnreadRow u;
+          u.key = env + L"|" + (w.worktreeId.empty() ? workspaceTitle : w.worktreeId);
+          u.botId = botId;
+          u.bot = botName;
+          u.env = env;
+          u.displayName = workspaceTitle;
+          u.repo = w.repo;
+          u.preview = firstLine(w.preview);
+          u.status = !w.sidebarStatus.empty() ? w.sidebarStatus : w.status;
+          u.worktreeId = w.worktreeId;
+          u.workspaceKind = w.workspaceKind;
+          u.sessionId = bestSession;
+          u.lastActivityAt = w.lastActivityAt;
+          unread.push_back(std::move(u));
+        }
+        // working group: only rows that currently have a working agent
+        WorkingGroup grp;
+        grp.env = env;
+        grp.worktreeId = w.worktreeId;
+        grp.workspaceKind = w.workspaceKind;
+        grp.displayName = workspaceTitle;
+        grp.repo = w.repo;
+        grp.branch = w.branch;
+        grp.bot = botName;
+        grp.botId = botId;
+        grp.addressLine = w.addressLine;
+        grp.botHome = w.botHome;
+        grp.lastActivityAt = w.lastActivityAt;
+        for (size_t j = 0; j < w.agents.size(); j++) {
+          const auto& a = w.agents[j];
+          if (a.state != L"working") continue;
+          WorkingAgent wa;
+          wa.key = env + L"|" + (w.worktreeId.empty() ? workspaceTitle : w.worktreeId) + L"#agent#" + std::to_wstring(j);
+          wa.title = firstLine(a.taskTitle, 80);
+          if (wa.title.empty()) wa.title = firstLine(a.prompt, 80);
+          if (wa.title.empty()) wa.title = firstLine(a.conversationName, 80);
+          if (wa.title.empty()) wa.title = firstLine(a.displayName, 80);
+          if (wa.title.empty()) wa.title = firstLine(a.lastAssistantMessage, 80);
+          if (wa.title.empty()) wa.title = L"工作中";
+          wa.agentType = a.agentType;
+          wa.sessionId = a.orcaSessionId.empty() ? bestSession : a.orcaSessionId;
+          wa.state = a.state;
+          wa.startedAt = a.stateStartedAt ? a.stateStartedAt : a.updatedAt;
+          wa.updatedAt = a.updatedAt;
+          grp.agents.push_back(std::move(wa));
+        }
+        if (!grp.agents.empty()) workingGroups.push_back(std::move(grp));
+      }
+    }
+
+    std::sort(unread.begin(), unread.end(), [](const UnreadRow& a, const UnreadRow& b) {
+      return a.lastActivityAt > b.lastActivityAt;
+    });
+    std::stable_sort(bots.begin(), bots.end(), [](const Bot& a, const Bot& b) {
+      bool al = a.env == L"local", bl = b.env == L"local";
+      if (al != bl) return al;
+      return a.lastActivityAt > b.lastActivityAt;
+    });
+    std::stable_sort(workingGroups.begin(), workingGroups.end(), [](const WorkingGroup& a, const WorkingGroup& b) {
+      bool al = a.env == L"local", bl = b.env == L"local";
+      if (al != bl) return al;
+      long long ta = a.lastActivityAt, tb = b.lastActivityAt;
+      for (const auto& ag : a.agents) ta = std::max(ta, ag.updatedAt);
+      for (const auto& ag : b.agents) tb = std::max(tb, ag.updatedAt);
+      return ta > tb;
+    });
+
+    std::wstring fastError;
+    for (int i = 0; i < n; i++) {
+      if (!envOk[(size_t)i]) {
+        fastError = L"部分数据不可用（环境连接失败）";
+        break;
+      }
+    }
+    std::vector<std::pair<std::wstring, bool>> health;
+    health.emplace_back(L"local", envOk[0]);
+    for (size_t i = 0; i < envs.size(); i++) health.emplace_back(envs[i], envOk[i + 1]);
+
+    {
+      AcquireSRWLockExclusive(&g_stateLock);
+      G.bots = std::move(bots);
+      G.agentNeeds = std::move(agentNeeds);
+      G.unread = std::move(unread);
+      G.workingGroups = std::move(workingGroups);
+      G.envHealth = std::move(health);
+      G.fastError = fastError;
+      G.updatedFast = nowMs();
+      ReleaseSRWLockExclusive(&g_stateLock);
+    }
+    if (g_hwnd) PostMessageW(g_hwnd, WM_APP_REFRESH, 0, 0);
+    waitCycle(0, 3000);
+  }
+  return 0;
+}
+
+static DWORD WINAPI slowPollThread(LPVOID) {
+  for (;;) {
+    {
+      AcquireSRWLockExclusive(&g_wakeLock);
+      bool stop = g_stop;
+      ReleaseSRWLockExclusive(&g_wakeLock);
+      if (stop) break;
+    }
+
+    std::vector<Bot> botsSnap;
+    std::vector<std::pair<std::wstring, std::wstring>> chatTargets;
+    {
+      AcquireSRWLockExclusive(&g_stateLock);
+      botsSnap = G.bots;
+      std::set<std::wstring> seen;
+      for (const auto& u : G.unread) {
+        if (u.bot.empty()) continue;
+        std::wstring k = u.env + L"|" + u.bot;
+        if (seen.insert(k).second) chatTargets.emplace_back(u.env, u.bot);
+      }
+      ReleaseSRWLockExclusive(&g_stateLock);
+    }
+    if (botsSnap.empty()) {
+      waitCycle(1, 1500);
+      continue;
+    }
+
+    int nb = (int)botsSnap.size();
+    int nc = (int)chatTargets.size();
+    std::vector<std::vector<NeedItem>> perItems((size_t)nb);
+    std::vector<std::map<std::wstring, std::wstring>> perChat((size_t)nc);
+    std::vector<std::wstring> botErrs((size_t)nb);
+
+    runParallel(nb + nc, [&](int idx) {
+      if (idx < nb) {
+        const Bot& b = botsSnap[(size_t)idx];
+        std::vector<std::wstring> args = {L"bot", L"item", L"list", L"--bot", b.name};
+        if (b.env != L"local") {
+          args.push_back(L"--environment");
+          args.push_back(b.env);
+        }
+        args.push_back(L"--status");
+        args.push_back(L"needs-you");
+        args.push_back(L"--limit");
+        args.push_back(L"100");
+        args.push_back(L"--json");
+        CliResult rr = runOrca(args, 12000);
+        std::wstring e;
+        if (!rr.ok) {
+          botErrs[(size_t)idx] = rr.err;
+          return;
+        }
+        if (!parseNeedsItems(rr.out, b, perItems[(size_t)idx], e)) botErrs[(size_t)idx] = e;
+      } else {
+        int ci = idx - nb;
+        const std::wstring& env = chatTargets[(size_t)ci].first;
+        const std::wstring& name = chatTargets[(size_t)ci].second;
+        std::vector<std::wstring> args = {L"bot", L"chats", L"--bot", name};
+        if (env != L"local") {
+          args.push_back(L"--environment");
+          args.push_back(env);
+        }
+        args.push_back(L"--json");
+        CliResult rr = runOrca(args, 12000);
+        std::wstring preview;
+        if (rr.ok && parseChatPreview(rr.out, preview) && !preview.empty()) {
+          perChat[(size_t)ci][env + L"|" + name] = preview;
+        }
+      }
+    });
+
+    std::vector<NeedItem> items;
+    for (auto& v : perItems) {
+      for (auto& it : v) items.push_back(std::move(it));
+    }
+    std::sort(items.begin(), items.end(), [](const NeedItem& a, const NeedItem& b) {
+      return a.updatedAt > b.updatedAt;
+    });
+    std::map<std::wstring, std::wstring> previews;
+    for (auto& m : perChat) {
+      for (auto& kv : m) previews[kv.first] = kv.second;
+    }
+    bool anyErr = false;
+    for (auto& e : botErrs) {
+      if (!e.empty()) { anyErr = true; break; }
+    }
+
+    {
+      AcquireSRWLockExclusive(&g_stateLock);
+      G.itemNeeds = std::move(items);
+      G.chatPreview = std::move(previews);
+      G.slowError = anyErr ? L"部分待办读取失败" : L"";
+      G.updatedSlow = nowMs();
+      ReleaseSRWLockExclusive(&g_stateLock);
+    }
+    if (g_hwnd) PostMessageW(g_hwnd, WM_APP_REFRESH, 0, 0);
+    waitCycle(1, 9000);
+  }
+  return 0;
+}
+
+// Archive poll: every 60s, fetch every bot's full item list (--all --limit 100).
+static DWORD WINAPI archivePollThread(LPVOID) {
+  for (;;) {
+    {
+      AcquireSRWLockExclusive(&g_wakeLock);
+      bool stop = g_stop;
+      ReleaseSRWLockExclusive(&g_wakeLock);
+      if (stop) break;
+    }
+    std::vector<Bot> botsSnap;
+    {
+      AcquireSRWLockExclusive(&g_stateLock);
+      botsSnap = G.bots;
+      ReleaseSRWLockExclusive(&g_stateLock);
+    }
+    if (botsSnap.empty()) {
+      waitCycle(2, 1500);
+      continue;
+    }
+    int nb = (int)botsSnap.size();
+    std::vector<std::vector<ArchiveItem>> per((size_t)nb);
+    std::vector<std::wstring> errs((size_t)nb);
+    runParallel(nb, [&](int idx) {
+      const Bot& b = botsSnap[(size_t)idx];
+      std::vector<std::wstring> args = {L"bot", L"item", L"list", L"--bot", b.name};
+      if (b.env != L"local") {
+        args.push_back(L"--environment");
+        args.push_back(b.env);
+      }
+      args.push_back(L"--all");
+      args.push_back(L"--limit");
+      args.push_back(L"100");
+      args.push_back(L"--json");
+      CliResult rr = runOrca(args, 15000);
+      std::wstring e;
+      if (!rr.ok) {
+        errs[(size_t)idx] = rr.err.empty() ? L"无法运行 orca" : rr.err;
+        return;
+      }
+      if (!parseArchiveItems(rr.out, b, per[(size_t)idx], e)) errs[(size_t)idx] = e;
+    });
+    std::vector<ArchiveItem> all;
+    for (auto& v : per) {
+      for (auto& x : v) all.push_back(std::move(x));
+    }
+    std::sort(all.begin(), all.end(), [](const ArchiveItem& a, const ArchiveItem& b) {
+      long long ta = a.closedAt > 0 ? a.closedAt : a.updatedAt;
+      long long tb = b.closedAt > 0 ? b.closedAt : b.updatedAt;
+      return ta > tb;
+    });
+    if (all.size() > 200) all.resize(200);
+    bool anyErr = false;
+    for (const auto& e : errs) {
+      if (!e.empty()) {
+        anyErr = true;
+        break;
+      }
+    }
+    {
+      AcquireSRWLockExclusive(&g_stateLock);
+      G.archive = std::move(all);
+      G.archiveError = anyErr ? L"部分留档读取失败" : L"";
+      G.archiveLoaded = true;
+      G.updatedArchive = nowMs();
+      ReleaseSRWLockExclusive(&g_stateLock);
+    }
+    if (g_hwnd) PostMessageW(g_hwnd, WM_APP_REFRESH, 0, 0);
+    waitCycle(2, 60000);
+  }
+  return 0;
+}
+
+// =====================================================================
+// UI state, theme, fonts
+// =====================================================================
+
+enum PageId { PAGE_OVERVIEW = 0, PAGE_NEEDS = 1, PAGE_UNREAD = 2, PAGE_WORKING = 3, PAGE_BOTS = 4, PAGE_COUNT = 5 };
+
+struct UiState {
+  bool loaded = false;
+  bool fastOk = true;
+  std::vector<Bot> bots;
+  std::vector<NeedItem> items;
+  std::vector<NeedItem> agents;
+  std::vector<UnreadRow> unread;
+  std::vector<WorkingGroup> workingGroups;
+  std::vector<ArchiveItem> archive;
+  bool archiveLoaded = false;
+  std::vector<std::pair<std::wstring, bool>> envHealth;
+  std::map<std::wstring, std::wstring> chatPreview;
+  std::wstring error;
+  long long updatedAt = 0;
+};
+
+static UiState g_ui;
+
+struct UiRow {
+  enum Kind { Tiles, Updated, Sec, More, Need, Archive, Seg, Chips, Unread, WorkingGroupRow, WorkingAgentRow, BotRow, Quiet, QuietCard, EmptyState, Skeleton, KindCount } kind = EmptyState;
+  std::wstring key;
+  int index = -1;
+  int sub = 0;
+  int y = 0;
+  int h = 0;
+};
+
+static std::vector<UiRow> g_rows;
+static std::vector<NeedItem> g_needsVisible;
+static std::vector<ArchiveItem> g_archiveVisible;
+static std::vector<UnreadRow> g_unreadVisible;
+static std::vector<Bot> g_botsVisible;
+static std::vector<WorkingGroup> g_workingVisible;
+static int g_countNeeds = 0, g_countUnread = 0, g_countWorking = 0, g_countBots = 0, g_countArchive = 0;
+static int g_todayDone = 0;
+static int g_contentH = 0, g_maxScroll = 0, g_scrollY = 0;
+static int g_clientW = 0, g_clientH = 0;
+static int g_dpi = 96;
+static int g_page = PAGE_OVERVIEW;
+static int g_needsSeg = 0;      // 0 = 待处理, 1 = 留档
+static int g_archiveFilter = 0;  // 0 all, 1 needs_you, 2 in_progress, 3 waiting, 4 done, 5 canceled
+static std::vector<std::pair<int, int>> g_chipRanges;
+static bool g_collapsed = false;
+static bool g_dnd = false;
+static bool g_soundOn = false;
+static bool g_autoStart = false;   // 随 Orca 启动（Run 值带 --follow 的隐藏守护）
+static bool g_followStateLoaded = false;
+static HWND g_orcaHwnd = nullptr;
+static bool g_orcaSeen = false;
+static bool g_appBarRegistered = false;
+static bool g_inAppBarPos = false;
+static RECT g_lastAppBarRc{0, 0, 0, 0};
+static UINT g_msgTaskbarCreated = 0;
+
+static std::wstring g_query;
+static std::wstring g_hoverKey;
+static std::wstring g_selectedKey;
+static int g_hoverBtn = 0;   // 1 close, 2 pin, 3 refresh, 4 fold
+static int g_hoverTab = -1;
+static bool g_topmost = true;
+static bool g_dragThumb = false;
+static int g_dragStartY = 0, g_dragStartScroll = 0;
+static bool g_mouseTracked = false;
+static std::map<std::wstring, ULONGLONG> g_hideUnread;  // key -> expiry tick
+static std::wstring g_toast;
+static ULONGLONG g_toastUntil = 0;
+static std::wstring g_notify;
+static ULONGLONG g_notifyUntil = 0;
+static int g_notifyTargetPage = -1;
+static RECT g_notifyRect{0, 0, 0, 0};
+static int g_tickCount = 0;
+
+static HWND g_searchEdit = nullptr;
+static WNDPROC g_oldEditProc = nullptr;
+static bool g_placeholderActive = true;
+static bool g_editFocused = false;
+static const wchar_t* kPlaceholder = L"搜索全部页面";
+
+static Appearance g_app;
+static bool g_themeReady = false;
+static uint64_t g_appStamp = 0;
+static double g_zoom = 1.0;
+static std::wstring g_face = L"Microsoft YaHei UI";
+
+struct Theme {
+  COLORREF bg, card, cardHover, cardSel, inputBg;
+  COLORREF border, borderHover, borderSel;
+  COLORREF text, textSoft, muted, dim, section;
+  COLORREF primary, primaryFg;
+  COLORREF green, amber, blue, red, purple;
+  COLORREF errFg, scrollThumb;
+  COLORREF toastBg, toastFg;
+  COLORREF logoBg, logoFg;
+};
+static Theme g_th{};
+
+static HFONT g_fTitle = nullptr, g_fTab = nullptr, g_fTabActive = nullptr;
+static HFONT g_fStatNum = nullptr, g_fStatLabel = nullptr, g_fSection = nullptr;
+static HFONT g_fItemTitle = nullptr, g_fItemSub = nullptr, g_fMeta = nullptr;
+static HFONT g_fBotName = nullptr, g_fBotStatus = nullptr;
+static HFONT g_fEmptyTitle = nullptr, g_fEmptyHint = nullptr, g_fToast = nullptr, g_fBadge = nullptr;
+static HFONT g_fIcons = nullptr, g_fIconsMini = nullptr, g_fEdit = nullptr;
+static HBRUSH g_bgBrush = nullptr, g_editBrush = nullptr;
+
+static const int TIMER_TICK = 1;
+static const int TIMER_RECONCILE = 2;
+static const int TIMER_ORCAWATCH = 3;
+static const int TIMER_ORCAFIT = 4;
+static const int ID_EDIT = 101;
+
+static void applyAppBarPos();
+static HWND findOrcaMainWindow();
+
+static inline int S(int v) { return (int)llround((double)v * g_dpi * g_zoom / 96.0); }
+
+static std::wstring envLabel(const std::wstring& env) {
+  return env == L"local" ? L"本机" : env;
+}
+
+static void buildTheme(bool dark) {
+  Theme t{};
+  if (dark) {
+    t.bg = HEXC(0x0a0a0a);
+    t.card = HEXC(0x171717);
+    t.cardHover = HEXC(0x1f1f1f);
+    t.cardSel = HEXC(0x262626);
+    t.inputBg = HEXC(0x111111);
+    t.border = HEXC(0x262626);
+    t.borderHover = HEXC(0x3a3a3a);
+    t.borderSel = HEXC(0x525252);
+    t.text = HEXC(0xf0f0f0);
+    t.textSoft = HEXC(0xd6d6d6);
+    t.muted = HEXC(0xacacac);
+    t.dim = HEXC(0x8c8c8c);
+    t.section = HEXC(0x9a9a9a);
+    t.primary = HEXC(0xe5e5e5);
+    t.primaryFg = HEXC(0x171717);
+    t.green = HEXC(0x5fd08a);
+    t.amber = HEXC(0xe6b25c);
+    t.blue = HEXC(0x74a5f7);
+    t.red = HEXC(0xf27b72);
+    t.purple = HEXC(0xb392f0);
+    t.errFg = HEXC(0xf27b72);
+    t.scrollThumb = HEXC(0x3a3a3a);
+    t.logoBg = HEXC(0xf0f0f0);
+    t.logoFg = HEXC(0x171717);
+  } else {
+    t.bg = HEXC(0xffffff);
+    t.card = HEXC(0xffffff);
+    t.cardHover = HEXC(0xf7f7f7);
+    t.cardSel = HEXC(0xf0f0f0);
+    t.inputBg = HEXC(0xffffff);
+    t.border = HEXC(0xe5e5e5);
+    t.borderHover = HEXC(0xd4d4d4);
+    t.borderSel = HEXC(0xa1a1a1);
+    t.text = HEXC(0x0a0a0a);
+    t.textSoft = HEXC(0x262626);
+    t.muted = HEXC(0x5c5c5c);
+    t.dim = HEXC(0x737373);
+    t.section = HEXC(0x525252);
+    t.primary = HEXC(0x171717);
+    t.primaryFg = HEXC(0xfafafa);
+    t.green = HEXC(0x17794a);
+    t.amber = HEXC(0xa55f0a);
+    t.blue = HEXC(0x2f62d0);
+    t.red = HEXC(0xc0392b);
+    t.purple = HEXC(0x7048c8);
+    t.errFg = HEXC(0xb42318);
+    t.scrollThumb = HEXC(0xc8c8c8);
+    t.logoBg = HEXC(0x171717);
+    t.logoFg = HEXC(0xfafafa);
+  }
+  t.toastBg = t.primary;
+  t.toastFg = t.primaryFg;
+  g_th = t;
+}
+
+static UINT queryDpiForWindow(HWND h) {
+  typedef UINT(WINAPI * GetDpiForWindowFn)(HWND);
+  static GetDpiForWindowFn fn = (GetDpiForWindowFn)GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow");
+  if (fn && h) {
+    UINT d = fn(h);
+    if (d) return d;
+  }
+  HDC dc = GetDC(nullptr);
+  UINT d = dc ? (UINT)GetDeviceCaps(dc, LOGPIXELSX) : 96;
+  if (dc) ReleaseDC(nullptr, dc);
+  return d ? d : 96;
+}
+
+static int CALLBACK enumFontCb(const LOGFONTW*, const TEXTMETRICW*, DWORD, LPARAM lp) {
+  *(bool*)lp = true;
+  return 0;
+}
+
+static bool fontExists(const std::wstring& face) {
+  if (face.empty()) return false;
+  HDC dc = GetDC(nullptr);
+  if (!dc) return false;
+  LOGFONTW lf{};
+  wcsncpy(lf.lfFaceName, face.c_str(), LF_FACESIZE - 1);
+  lf.lfCharSet = DEFAULT_CHARSET;
+  bool found = false;
+  EnumFontFamiliesExW(dc, &lf, enumFontCb, (LPARAM)&found, 0);
+  ReleaseDC(nullptr, dc);
+  return found;
+}
+
+static std::wstring resolveFace(const std::wstring& requested) {
+  if (!requested.empty() && fontExists(requested)) return requested;
+  if (fontExists(L"Microsoft YaHei UI")) return L"Microsoft YaHei UI";
+  if (fontExists(L"Segoe UI")) return L"Segoe UI";
+  return L"Microsoft YaHei UI";
+}
+
+static HFONT makeFontFace(const wchar_t* face, int px, int weight) {
+  return CreateFontW(-S(px), 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                     CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, face);
+}
+
+static HFONT makeFont(int px, int weight) {
+  return makeFontFace(g_face.c_str(), px, weight);
+}
+
+static void createFonts() {
+  HFONT* fonts[] = {&g_fTitle, &g_fTab, &g_fTabActive, &g_fStatNum, &g_fStatLabel, &g_fSection,
+                    &g_fItemTitle, &g_fItemSub, &g_fMeta, &g_fBotName, &g_fBotStatus, &g_fEmptyTitle,
+                    &g_fEmptyHint, &g_fToast, &g_fBadge, &g_fIcons, &g_fIconsMini, &g_fEdit};
+  for (HFONT* f : fonts) {
+    if (*f) {
+      DeleteObject(*f);
+      *f = nullptr;
+    }
+  }
+  g_fTitle = makeFont(13, FW_SEMIBOLD);
+  g_fTab = makeFont(12, FW_NORMAL);
+  g_fTabActive = makeFont(12, FW_SEMIBOLD);
+  g_fStatNum = makeFont(21, FW_SEMIBOLD);
+  g_fStatLabel = makeFont(11, FW_NORMAL);
+  g_fSection = makeFont(11, FW_SEMIBOLD);
+  g_fItemTitle = makeFont(13, FW_SEMIBOLD);
+  g_fItemSub = makeFont(12, FW_NORMAL);
+  g_fMeta = makeFont(11, FW_NORMAL);
+  g_fBotName = makeFont(13, FW_NORMAL);
+  g_fBotStatus = makeFont(11, FW_NORMAL);
+  g_fEmptyTitle = makeFont(13, FW_SEMIBOLD);
+  g_fEmptyHint = makeFont(11, FW_NORMAL);
+  g_fToast = makeFont(12, FW_NORMAL);
+  g_fBadge = makeFont(10, FW_NORMAL);
+  g_fIcons = makeFontFace(L"Segoe MDL2 Assets", 13, FW_NORMAL);
+  g_fIconsMini = makeFontFace(L"Segoe MDL2 Assets", 15, FW_NORMAL);
+  g_fEdit = makeFont(13, FW_NORMAL);
+}
+
+// =====================================================================
+// Painting helpers
+// =====================================================================
+
+static void drawText(HDC dc, const std::wstring& s, RECT r, HFONT f, COLORREF color, UINT flags) {
+  if (s.empty() || !f) return;
+  HGDIOBJ of = SelectObject(dc, f);
+  SetTextColor(dc, color);
+  SetBkMode(dc, TRANSPARENT);
+  DrawTextW(dc, s.c_str(), (int)s.size(), &r, flags | DT_NOPREFIX);
+  SelectObject(dc, of);
+}
+
+static void drawGlyphFont(HDC dc, HFONT font, const wchar_t* glyph, RECT r, COLORREF color) {
+  if (!font) return;
+  HGDIOBJ of = SelectObject(dc, font);
+  SetTextColor(dc, color);
+  SetBkMode(dc, TRANSPARENT);
+  DrawTextW(dc, glyph, -1, &r, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+  SelectObject(dc, of);
+}
+
+static void drawGlyph(HDC dc, const wchar_t* glyph, RECT r, COLORREF color) {
+  drawGlyphFont(dc, g_fIcons, glyph, r, color);
+}
+
+static int textW(HDC dc, const std::wstring& s, HFONT f) {
+  if (s.empty() || !f) return 0;
+  HGDIOBJ of = SelectObject(dc, f);
+  SIZE sz{};
+  GetTextExtentPoint32W(dc, s.c_str(), (int)s.size(), &sz);
+  SelectObject(dc, of);
+  return sz.cx;
+}
+
+static void fillColor(HDC dc, RECT r, COLORREF c) {
+  HBRUSH br = CreateSolidBrush(c);
+  FillRect(dc, &r, br);
+  DeleteObject(br);
+}
+
+static void drawRoundRect(HDC dc, RECT r, int radius, COLORREF fill, COLORREF border, bool hasBorder) {
+  if (r.right <= r.left || r.bottom <= r.top) return;
+  HBRUSH br = CreateSolidBrush(fill);
+  HPEN pen = hasBorder ? CreatePen(PS_SOLID, 1, border) : nullptr;
+  HGDIOBJ ob = SelectObject(dc, br);
+  HGDIOBJ op = SelectObject(dc, hasBorder ? pen : GetStockObject(NULL_PEN));
+  RoundRect(dc, r.left, r.top, r.right, r.bottom, radius * 2, radius * 2);
+  SelectObject(dc, ob);
+  SelectObject(dc, op);
+  DeleteObject(br);
+  if (hasBorder && pen) DeleteObject(pen);
+}
+
+static void drawDot(HDC dc, int cx, int cy, int r, COLORREF c) {
+  if (r < 1) r = 1;
+  HBRUSH br = CreateSolidBrush(c);
+  HGDIOBJ ob = SelectObject(dc, br);
+  HGDIOBJ op = SelectObject(dc, GetStockObject(NULL_PEN));
+  Ellipse(dc, cx - r, cy - r, cx + r + 1, cy + r + 1);
+  SelectObject(dc, ob);
+  SelectObject(dc, op);
+  DeleteObject(br);
+}
+
+// Minimal mark: rounded square with three dotted lines (matches app.ico).
+static void drawLogoVector(HDC dc, RECT box, COLORREF bg, COLORREF fg) {
+  int size = box.right - box.left;
+  if (size <= 0) return;
+  int radius = (int)llround(size * 0.225);
+  drawRoundRect(dc, box, radius, bg, 0, false);
+  int t = (int)llround(size * 0.075);
+  if (t < 2) t = 2;
+  int dotR = (int)llround(size * 0.058);
+  if (dotR < 1) dotR = 1;
+  int dotX = box.left + (int)llround(size * 0.30);
+  int x0 = box.left + (int)llround(size * 0.435);
+  int x1 = box.left + (int)llround(size * 0.75);
+  HBRUSH br = CreateSolidBrush(fg);
+  HGDIOBJ ob = SelectObject(dc, br);
+  HGDIOBJ op = SelectObject(dc, GetStockObject(NULL_PEN));
+  const double rows[3] = {0.32, 0.5, 0.68};
+  for (double f : rows) {
+    int cy = box.top + (int)llround(size * f);
+    Ellipse(dc, dotX - dotR, cy - dotR, dotX + dotR + 1, cy + dotR + 1);
+    RECT bar{x0, cy - t / 2, x1, cy - t / 2 + t};
+    if (bar.bottom <= bar.top) bar.bottom = bar.top + 1;
+    RoundRect(dc, bar.left, bar.top, bar.right, bar.bottom, t, t);
+  }
+  SelectObject(dc, ob);
+  SelectObject(dc, op);
+  DeleteObject(br);
+}
+
+// =====================================================================
+// Layout
+// =====================================================================
+
+struct Metrics {
+  int W = 0, H = 0;
+  int pad = 0;
+  int headerH = 0;
+  int tabTop = 0, tabH = 0, tabPillH = 0;
+  int searchLeft = 0, searchTop = 0, searchH = 0, searchW = 0;
+  int errTop = 0, errH = 0;
+  int listTop = 0, listBottom = 0;
+  int statusTop = 0, statusH = 0;
+};
+
+static Metrics calcMetrics(int W, int H) {
+  Metrics m;
+  m.W = W;
+  m.H = H;
+  m.pad = S(12);
+  m.headerH = S(34);
+  m.tabTop = m.headerH;
+  m.tabH = S(36);
+  m.tabPillH = S(28);
+  m.searchLeft = m.pad;
+  m.searchTop = m.tabTop + m.tabH + S(2);
+  m.searchH = S(30);
+  m.searchW = W - 2 * m.pad;
+  m.errTop = m.searchTop + m.searchH + S(4);
+  m.errH = g_ui.error.empty() ? 0 : S(20);
+  m.listTop = m.searchTop + m.searchH + S(8) + m.errH;
+  m.statusH = S(22);
+  m.statusTop = H - m.statusH;
+  m.listBottom = m.statusTop - S(2);
+  return m;
+}
+
+static std::wstring archiveStatusLabel(const std::wstring& st) {
+  if (st == L"needs_you") return L"需要我";
+  if (st == L"in_progress") return L"进行中";
+  if (st == L"waiting") return L"等待中";
+  if (st == L"done") return L"已完成";
+  if (st == L"canceled") return L"已取消";
+  if (st == L"planned") return L"计划中";
+  return st;
+}
+
+static COLORREF archiveStatusColor(const std::wstring& st) {
+  if (st == L"needs_you") return g_th.amber;
+  if (st == L"in_progress") return g_th.blue;
+  if (st == L"waiting") return g_th.purple;
+  if (st == L"done") return g_th.green;
+  if (st == L"canceled") return g_th.muted;
+  return g_th.dim;
+}
+
+static bool isTodayLocal(long long ms) {
+  if (ms <= 0) return false;
+  time_t t = (time_t)(ms / 1000);
+  time_t n = time(nullptr);
+  struct tm a {}, b {};
+  struct tm* pa = localtime(&t);
+  if (!pa) return false;
+  a = *pa;
+  struct tm* pb = localtime(&n);
+  if (!pb) return false;
+  b = *pb;
+  return a.tm_year == b.tm_year && a.tm_yday == b.tm_yday;
+}
+
+static int segAt(int x, const Metrics& m) {
+  int l = m.pad + S(3), r = m.W - m.pad - S(3);
+  if (x < l || x >= r) return -1;
+  int mid = (l + r) / 2;
+  return x < mid ? 0 : 1;
+}
+
+static const wchar_t* kChipLabels[6] = {L"全部", L"需要我", L"进行中", L"等待中", L"已完成", L"已取消"};
+static const wchar_t* kArchiveStatusByChip[6] = {L"", L"needs_you", L"in_progress", L"waiting", L"done", L"canceled"};
+
+static void rebuildChipRanges(const Metrics& m) {
+  g_chipRanges.clear();
+  HDC dc = g_hwnd ? GetDC(g_hwnd) : nullptr;
+  int x = m.pad;
+  for (int i = 0; i < 6; i++) {
+    int tw = (dc && g_fMeta) ? textW(dc, kChipLabels[i], g_fMeta) : S(22);
+    int w = tw + S(12);
+    g_chipRanges.emplace_back(x, x + w);
+    x += w + S(3);
+  }
+  if (dc) ReleaseDC(g_hwnd, dc);
+}
+
+static int chipAt(int x) {
+  for (int i = 0; i < (int)g_chipRanges.size(); i++) {
+    if (x >= g_chipRanges[(size_t)i].first && x < g_chipRanges[(size_t)i].second) return i;
+  }
+  return -1;
+}
+
+static int groupHeaderH() { return S(50); }
+static int agentRowH() { return S(38); }
+static int workingCardH(const WorkingGroup& g) {
+  int n = (int)g.agents.size();
+  return groupHeaderH() + (n > 0 ? 1 + n * agentRowH() + S(6) : S(4));
+}
+
+static std::wstring formatElapsed(long long sinceMs) {
+  if (sinceMs <= 0) return std::wstring();
+  long long d = nowEpochMs() - sinceMs;
+  if (d < 0) d = 0;
+  long long sec = d / 1000;
+  if (sec < 60) return L"不到 1 分钟";
+  long long min = sec / 60;
+  if (min < 60) return std::to_wstring(min) + L" 分钟";
+  long long h = min / 60, m = min % 60;
+  if (h < 24) {
+    if (m == 0) return std::to_wstring(h) + L" 小时";
+    return std::to_wstring(h) + L" 小时 " + std::to_wstring(m) + L" 分";
+  }
+  return std::to_wstring(h / 24) + L" 天";
+}
+
+static void headerButtons(int W, int headerH, RECT* closeR, RECT* pinR, RECT* refreshR, RECT* foldR = nullptr) {
+  int bsz = S(24);
+  int by = (headerH - bsz) / 2;
+  RECT c{W - S(12) - bsz, by, W - S(12), by + bsz};
+  RECT p{W - S(12) - bsz * 2 - S(2), by, W - S(12) - bsz - S(2), by + bsz};
+  RECT r{W - S(12) - bsz * 3 - S(4), by, W - S(12) - bsz * 2 - S(4), by + bsz};
+  RECT f{W - S(12) - bsz * 4 - S(6), by, W - S(12) - bsz * 3 - S(6), by + bsz};
+  if (closeR) *closeR = c;
+  if (pinR) *pinR = p;
+  if (refreshR) *refreshR = r;
+  if (foldR) *foldR = f;
+}
+
+static bool ptIn(const RECT& r, int x, int y) {
+  return x >= r.left && x < r.right && y >= r.top && y < r.bottom;
+}
+
+static int buttonAt(int x, int y, int W, int headerH) {
+  RECT c, p, r, f;
+  headerButtons(W, headerH, &c, &p, &r, &f);
+  if (ptIn(c, x, y)) return 1;
+  if (ptIn(p, x, y)) return 2;
+  if (ptIn(r, x, y)) return 3;
+  if (ptIn(f, x, y)) return 4;
+  return 0;
+}
+
+struct ScrollInfo {
+  bool visible = false;
+  RECT track{};
+  RECT thumb{};
+};
+
+static ScrollInfo scrollInfo(const Metrics& m, int H) {
+  (void)H;
+  ScrollInfo si;
+  int listH = m.listBottom - m.listTop;
+  if (g_maxScroll <= 0 || listH <= 0) return si;
+  si.visible = true;
+  si.track = {m.W - S(8), m.listTop + S(2), m.W - S(3), m.listBottom - S(2)};
+  int trackH = si.track.bottom - si.track.top;
+  int thumbH = (int)((long long)trackH * listH / (g_contentH > 0 ? g_contentH : 1));
+  int minH = S(26);
+  if (thumbH < minH) thumbH = minH;
+  if (thumbH > trackH) thumbH = trackH;
+  int scrollable = trackH - thumbH;
+  int ty = si.track.top;
+  if (g_maxScroll > 0 && scrollable > 0) {
+    ty += (int)((long long)scrollable * g_scrollY / g_maxScroll);
+  }
+  si.thumb = {si.track.left, ty, si.track.right, ty + thumbH};
+  return si;
+}
+
+static int rowAt(int x, int y) {
+  if (!g_hwnd) return -1;
+  RECT rc;
+  GetClientRect(g_hwnd, &rc);
+  Metrics m = calcMetrics(rc.right, rc.bottom);
+  if (y < m.listTop || y >= m.listBottom) return -1;
+  if (x < 0 || x >= rc.right) return -1;
+  int cy = y - m.listTop + g_scrollY;
+  for (size_t i = 0; i < g_rows.size(); i++) {
+    const UiRow& r = g_rows[i];
+    if (cy >= r.y && cy < r.y + r.h) return (int)i;
+  }
+  return -1;
+}
+
+static void positionControls() {
+  if (!g_searchEdit) return;
+  Metrics m = calcMetrics(g_clientW, g_clientH);
+  int ex = m.searchLeft + S(29);
+  int ey = m.searchTop + (m.searchH - S(22)) / 2;
+  int ew = m.searchLeft + m.searchW - S(10) - ex;
+  if (ew < S(20)) ew = S(20);
+  MoveWindow(g_searchEdit, ex, ey, ew, S(22), TRUE);
+}
+
+static void clampScroll() {
+  if (g_scrollY > g_maxScroll) g_scrollY = g_maxScroll;
+  if (g_scrollY < 0) g_scrollY = 0;
+}
+
+static void showToast(const std::wstring& s) {
+  g_toast = s;
+  g_toastUntil = GetTickCount64() + 2200;
+  if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
+}
+
+static void RebuildLayout() {
+  if (!g_hwnd) return;
+  RECT rc;
+  GetClientRect(g_hwnd, &rc);
+  int W = rc.right, H = rc.bottom;
+  Metrics m = calcMetrics(W, H);
+  rebuildChipRanges(m);
+
+  ULONGLONG now = GetTickCount64();
+  for (auto it = g_hideUnread.begin(); it != g_hideUnread.end();) {
+    if (now >= it->second) it = g_hideUnread.erase(it);
+    else ++it;
+  }
+
+  // Combined, unfiltered sets (for totals)
+  std::vector<NeedItem> needsAll;
+  needsAll.reserve(g_ui.items.size() + g_ui.agents.size());
+  for (const auto& it : g_ui.items) needsAll.push_back(it);
+  for (const auto& it : g_ui.agents) needsAll.push_back(it);
+  std::sort(needsAll.begin(), needsAll.end(), [](const NeedItem& a, const NeedItem& b) {
+    return a.updatedAt > b.updatedAt;
+  });
+
+  std::vector<UnreadRow> unreadAll;
+  for (const auto& u : g_ui.unread) {
+    if (g_hideUnread.count(u.key)) continue;
+    UnreadRow c = u;
+    if (c.preview.empty()) {
+      auto pit = g_ui.chatPreview.find(c.env + L"|" + c.bot);
+      if (pit != g_ui.chatPreview.end()) c.preview = pit->second;
+    }
+    unreadAll.push_back(std::move(c));
+  }
+
+  std::set<std::wstring> needsBotKey;
+  for (const auto& it : needsAll) {
+    if (!it.bot.empty()) needsBotKey.insert(it.env + L"|" + it.bot);
+  }
+  std::vector<Bot> botsAll = g_ui.bots;
+  for (auto& b : botsAll) b.hasNeeds = needsBotKey.count(b.env + L"|" + b.name) > 0;
+
+  const std::vector<WorkingGroup>& workingAll = g_ui.workingGroups;
+
+  g_countNeeds = (int)needsAll.size();
+  g_countUnread = (int)unreadAll.size();
+  g_countWorking = 0;
+  for (const auto& g : workingAll) g_countWorking += (int)g.agents.size();
+  g_countBots = (int)botsAll.size();
+  g_countArchive = (int)g_ui.archive.size();
+  g_todayDone = 0;
+  for (const auto& a : g_ui.archive) {
+    if (a.status == L"done" && isTodayLocal(a.closedAt ? a.closedAt : a.updatedAt)) g_todayDone++;
+  }
+
+  // Filter by query (global search across all pages)
+  std::wstring q = toLower(trim(g_query));
+  bool hasQuery = !q.empty();
+  auto matches = [&](std::initializer_list<const std::wstring*> fields) -> bool {
+    if (q.empty()) return true;
+    for (const std::wstring* f : fields) {
+      if (containsCI(*f, q)) return true;
+    }
+    return false;
+  };
+
+  std::vector<NeedItem> needs;
+  for (const auto& it : needsAll) {
+    if (matches({&it.title, &it.question, &it.bot, &it.env, &it.number})) needs.push_back(it);
+  }
+  std::vector<UnreadRow> unread;
+  for (const auto& u : unreadAll) {
+    if (matches({&u.displayName, &u.preview, &u.repo, &u.bot, &u.env})) unread.push_back(u);
+  }
+  std::vector<Bot> bots;
+  for (const auto& b : botsAll) {
+    if (matches({&b.name, &b.agent, &b.env, &b.statusLabel})) bots.push_back(b);
+  }
+  std::vector<WorkingGroup> working;
+  for (const auto& g : workingAll) {
+    bool ok = matches({&g.displayName, &g.repo, &g.branch, &g.bot, &g.env});
+    if (!ok) {
+      for (const auto& a : g.agents) {
+        if (matches({&a.title, &a.agentType})) {
+          ok = true;
+          break;
+        }
+      }
+    }
+    if (ok) working.push_back(g);
+  }
+  std::vector<ArchiveItem> archive;
+  if (hasQuery) {
+    for (const auto& a : g_ui.archive) {
+      if (matches({&a.title, &a.question, &a.closeNote, &a.bot, &a.env, &a.number})) archive.push_back(a);
+    }
+  } else if (g_page == PAGE_NEEDS && g_needsSeg == 1) {
+    const std::wstring want = kArchiveStatusByChip[g_archiveFilter];
+    for (const auto& a : g_ui.archive) {
+      if (want.empty() || a.status == want) archive.push_back(a);
+    }
+  }
+
+  g_needsVisible = std::move(needs);
+  g_unreadVisible = std::move(unread);
+  g_botsVisible = std::move(bots);
+  g_workingVisible = std::move(working);
+  g_archiveVisible = std::move(archive);
+  g_rows.clear();
+
+  int y = 0;
+  auto push = [&](UiRow::Kind k, const std::wstring& key, int idx, int sub, int h) {
+    UiRow r;
+    r.kind = k;
+    r.key = key;
+    r.index = idx;
+    r.sub = sub;
+    r.y = y;
+    r.h = h;
+    g_rows.push_back(r);
+    y += h;
+  };
+
+  const int needH = S(62);
+  const int unreadH = S(54);
+  const int cardGap = S(6);
+
+  if (!g_ui.loaded) {
+    push(UiRow::Quiet, L"q:loading", -1, 0, S(34));
+    for (int i = 0; i < 3; i++) push(UiRow::Skeleton, L"sk:" + std::to_wstring(i), i, 0, S(54) + S(8));
+  } else if (hasQuery) {
+    // Global search: grouped results across all pages, replacing the current page.
+    bool any = false;
+    if (!g_needsVisible.empty()) {
+      push(UiRow::Sec, L"sec:1", 1, (int)g_needsVisible.size(), S(34));
+      for (int i = 0; i < (int)g_needsVisible.size(); i++) {
+        push(UiRow::Need, g_needsVisible[(size_t)i].key, i, 0, needH + cardGap);
+      }
+      any = true;
+    }
+    if (!g_archiveVisible.empty()) {
+      push(UiRow::Sec, L"sec:5", 5, (int)g_archiveVisible.size(), S(34));
+      for (int i = 0; i < (int)g_archiveVisible.size(); i++) {
+        push(UiRow::Archive, L"ar:" + g_archiveVisible[(size_t)i].key, i, 0, needH + cardGap);
+      }
+      any = true;
+    }
+    if (!g_unreadVisible.empty()) {
+      push(UiRow::Sec, L"sec:2", 2, (int)g_unreadVisible.size(), S(34));
+      for (int i = 0; i < (int)g_unreadVisible.size(); i++) {
+        push(UiRow::Unread, g_unreadVisible[(size_t)i].key, i, 0, unreadH + cardGap);
+      }
+      any = true;
+    }
+    if (!g_workingVisible.empty()) {
+      int workingAgents = 0;
+      for (const auto& g : g_workingVisible) workingAgents += (int)g.agents.size();
+      push(UiRow::Sec, L"sec:3", 3, workingAgents, S(34));
+      for (int i = 0; i < (int)g_workingVisible.size(); i++) {
+        const WorkingGroup& g = g_workingVisible[(size_t)i];
+        push(UiRow::WorkingGroupRow, L"wg:" + g.env + L"|" + g.worktreeId, i, 0, workingCardH(g) + S(8));
+      }
+      any = true;
+    }
+    if (!g_botsVisible.empty()) {
+      push(UiRow::Sec, L"sec:4", 4, (int)g_botsVisible.size(), S(34));
+      for (int i = 0; i < (int)g_botsVisible.size(); i++) {
+        push(UiRow::BotRow, L"bot:" + g_botsVisible[(size_t)i].env + L"|" + g_botsVisible[(size_t)i].id, i, 0, S(34));
+      }
+      any = true;
+    }
+    if (!any) push(UiRow::EmptyState, L"empty:search", -1, -1, S(180));
+  } else if (g_page == PAGE_OVERVIEW) {
+    push(UiRow::Tiles, L"tiles", -1, 0, S(54) + S(10));
+    bool busy = g_countNeeds > 0 || g_countUnread > 0 || g_countWorking > 0;
+    if (!busy) {
+      push(UiRow::QuietCard, L"quietcard", -1, 0, S(70) + S(10));
+    }
+
+    if (busy) {
+      // --- needs preview ---
+      push(UiRow::Sec, L"sec:1", 1, (int)g_needsVisible.size(), S(34));
+      size_t shown = 0;
+      for (size_t i = 0; i < g_needsVisible.size() && shown < 2; i++, shown++) {
+        push(UiRow::Need, g_needsVisible[i].key, (int)i, 0, needH + cardGap);
+      }
+      if (g_needsVisible.empty()) push(UiRow::Quiet, L"q:1", -1, 1, S(30));
+      else push(UiRow::More, L"more:1", PAGE_NEEDS, (int)g_needsVisible.size(), S(30));
+
+      // --- unread preview ---
+      push(UiRow::Sec, L"sec:2", 2, (int)g_unreadVisible.size(), S(34));
+      shown = 0;
+      for (size_t i = 0; i < g_unreadVisible.size() && shown < 2; i++, shown++) {
+        push(UiRow::Unread, g_unreadVisible[i].key, (int)i, 0, unreadH + cardGap);
+      }
+      if (g_unreadVisible.empty()) push(UiRow::Quiet, L"q:2", -1, 2, S(30));
+      else push(UiRow::More, L"more:2", PAGE_UNREAD, (int)g_unreadVisible.size(), S(30));
+
+      // --- working preview ---
+      int workingAgents = 0;
+      for (const auto& g : g_workingVisible) workingAgents += (int)g.agents.size();
+      push(UiRow::Sec, L"sec:3", 3, workingAgents, S(34));
+      shown = 0;
+      for (size_t i = 0; i < g_workingVisible.size() && shown < 2; i++, shown++) {
+        const WorkingGroup& g = g_workingVisible[i];
+        push(UiRow::WorkingGroupRow, L"wg:" + g.env + L"|" + g.worktreeId, (int)i, 0, workingCardH(g) + S(8));
+      }
+      if (g_workingVisible.empty()) push(UiRow::Quiet, L"q:3", -1, 3, S(30));
+      else push(UiRow::More, L"more:3", PAGE_WORKING, workingAgents, S(30));
+    }
+
+    // --- bots preview (always) ---
+    push(UiRow::Sec, L"sec:4", 4, (int)g_botsVisible.size(), S(34));
+    size_t shownBots = 0;
+    for (size_t i = 0; i < g_botsVisible.size() && shownBots < 3; i++, shownBots++) {
+      push(UiRow::BotRow, L"bot:" + g_botsVisible[i].env + L"|" + g_botsVisible[i].id, (int)i, 0, S(34));
+    }
+    if (g_botsVisible.empty()) push(UiRow::Quiet, L"q:5", -1, 5, S(30));
+    else push(UiRow::More, L"more:4", PAGE_BOTS, (int)g_botsVisible.size(), S(30));
+  } else if (g_page == PAGE_NEEDS) {
+    push(UiRow::Seg, L"seg", g_needsSeg, 0, S(30) + S(10));
+    if (g_needsSeg == 0) {
+      for (int i = 0; i < (int)g_needsVisible.size(); i++) {
+        push(UiRow::Need, g_needsVisible[(size_t)i].key, i, 0, needH + cardGap);
+      }
+      if (g_needsVisible.empty()) push(UiRow::EmptyState, L"empty:1", -1, 1, S(180));
+    } else {
+      push(UiRow::Chips, L"chips", g_archiveFilter, 0, S(30) + S(8));
+      for (int i = 0; i < (int)g_archiveVisible.size(); i++) {
+        push(UiRow::Archive, L"ar:" + g_archiveVisible[(size_t)i].key, i, 0, needH + cardGap);
+      }
+      if (g_archiveVisible.empty()) {
+        if (!g_ui.archiveLoaded) push(UiRow::Quiet, L"q:arch-loading", -1, 7, S(34));
+        else if (g_ui.archive.empty()) push(UiRow::EmptyState, L"empty:5", -1, 5, S(180));
+        else push(UiRow::EmptyState, L"empty:6", -1, 6, S(180));
+      }
+    }
+  } else if (g_page == PAGE_UNREAD) {
+    for (int i = 0; i < (int)g_unreadVisible.size(); i++) {
+      push(UiRow::Unread, g_unreadVisible[(size_t)i].key, i, 0, unreadH + cardGap);
+    }
+    if (g_unreadVisible.empty()) push(UiRow::EmptyState, L"empty:2", -1, 2, S(180));
+  } else if (g_page == PAGE_WORKING) {
+    for (int i = 0; i < (int)g_workingVisible.size(); i++) {
+      const WorkingGroup& g = g_workingVisible[(size_t)i];
+      push(UiRow::WorkingGroupRow, L"wg:" + g.env + L"|" + g.worktreeId, i, 0, workingCardH(g) + S(8));
+    }
+    if (g_workingVisible.empty()) push(UiRow::EmptyState, L"empty:3", -1, 3, S(180));
+  } else if (g_page == PAGE_BOTS) {
+    for (int i = 0; i < (int)g_botsVisible.size(); i++) {
+      push(UiRow::BotRow, L"bot:" + g_botsVisible[(size_t)i].env + L"|" + g_botsVisible[(size_t)i].id, i, 0, S(34));
+    }
+    if (g_botsVisible.empty()) push(UiRow::EmptyState, L"empty:4", -1, 4, S(180));
+  }
+
+  // ruled-out empty messages for pages where total exists but filter yields nothing
+  if (g_page != PAGE_OVERVIEW && !g_rows.empty() && g_rows.size() == 1 && g_rows[0].kind == UiRow::EmptyState) {
+    // kind EmptyState already handles hasQuery internally in paint
+  }
+
+  g_contentH = y;
+  int listH = m.listBottom - m.listTop;
+  if (listH < 0) listH = 0;
+  g_maxScroll = g_contentH > listH ? g_contentH - listH : 0;
+  if (g_scrollY > g_maxScroll) g_scrollY = g_maxScroll;
+  if (g_scrollY < 0) g_scrollY = 0;
+
+  auto keyExists = [&](const std::wstring& k) -> bool {
+    if (k.empty()) return false;
+    if (k.rfind(L"tile:", 0) == 0) {
+      for (const auto& r : g_rows) {
+        if (r.kind == UiRow::Tiles) return true;
+      }
+      return false;
+    }
+    for (const auto& r : g_rows) {
+      if (r.key == k) return true;
+    }
+    return false;
+  };
+  if (!g_selectedKey.empty() && !keyExists(g_selectedKey)) g_selectedKey.clear();
+  if (!g_hoverKey.empty() && !keyExists(g_hoverKey)) g_hoverKey.clear();
+}
+
+static int listPageStep() {
+  if (!g_hwnd) return S(60);
+  RECT rc;
+  GetClientRect(g_hwnd, &rc);
+  Metrics m = calcMetrics(rc.right, rc.bottom);
+  int p = (m.listBottom - m.listTop) * 3 / 4;
+  if (p < 1) p = S(60);
+  return p;
+}
+
+// =====================================================================
+// Row painting
+// =====================================================================
+
+static const wchar_t* kTabLabels[PAGE_COUNT] = {L"总览", L"需要我", L"未读", L"工作中", L"Bots"};
+
+static RECT tabRectReal(const Metrics& m, int i) {
+  int x0 = S(8);
+  int avail = m.W - S(16);
+  int colW = avail / PAGE_COUNT;
+  int l = x0 + colW * i + S(1);
+  int r = (i == PAGE_COUNT - 1) ? (m.W - S(8) - S(1)) : (x0 + colW * (i + 1) - S(1));
+  int t = m.tabTop + (m.tabH - m.tabPillH) / 2;
+  return RECT{l, t, r, t + m.tabPillH};
+}
+
+static int tabAt(int x, int y, const Metrics& m) {
+  if (y < m.tabTop || y >= m.tabTop + m.tabH) return -1;
+  for (int i = 0; i < PAGE_COUNT; i++) {
+    if (ptIn(tabRectReal(m, i), x, y)) return i;
+  }
+  return -1;
+}
+
+static int tabCount(int page) {
+  switch (page) {
+    case PAGE_NEEDS: return g_countNeeds;
+    case PAGE_UNREAD: return g_countUnread;
+    case PAGE_WORKING: return g_countWorking;
+    case PAGE_BOTS: return g_countBots;
+    default: return -1;
+  }
+}
+
+static COLORREF tabAccent(int page) {
+  switch (page) {
+    case PAGE_NEEDS: return g_th.amber;
+    case PAGE_UNREAD: return g_th.blue;
+    case PAGE_WORKING: return g_th.green;
+    default: return g_th.muted;
+  }
+}
+
+static int tileW(const Metrics& m) {
+  int gap = S(8);
+  return (m.W - 2 * m.pad - 2 * gap) / 3;
+}
+
+static int tileAt(int x, const Metrics& m) {
+  int gap = S(8);
+  int tw = tileW(m);
+  for (int i = 0; i < 3; i++) {
+    int lx = m.pad + i * (tw + gap);
+    if (x >= lx && x < lx + tw) return i;
+  }
+  return -1;
+}
+
+static void paintTiles(HDC dc, int y, const Metrics& m) {
+  int gap = S(8);
+  int tw = tileW(m);
+  const wchar_t* labels[3] = {L"需要我", L"未读", L"工作中"};
+  int counts[3] = {g_countNeeds, g_countUnread, g_countWorking};
+  COLORREF colors[3] = {g_th.amber, g_th.blue, g_th.green};
+  for (int i = 0; i < 3; i++) {
+    int lx = m.pad + i * (tw + gap);
+    RECT tr{lx, y, lx + tw, y + S(54)};
+    bool hover = g_hoverKey == L"tile:" + std::to_wstring(i);
+    drawRoundRect(dc, tr, S(9), hover ? g_th.cardHover : g_th.card, hover ? g_th.borderHover : g_th.border, true);
+    RECT rl{lx + S(10), y + S(7), tr.right - S(8), y + S(23)};
+    drawText(dc, labels[i], rl, g_fStatLabel, g_th.muted, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
+    RECT rn{lx + S(10), y + S(22), tr.right - S(8), y + S(49)};
+    drawText(dc, std::to_wstring(counts[i]), rn, g_fStatNum, counts[i] > 0 ? colors[i] : g_th.dim,
+             DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+  }
+}
+
+static void paintWorkingGroup(HDC dc, const UiRow& r, int y, const Metrics& m) {
+  if (r.index < 0 || r.index >= (int)g_workingVisible.size()) return;
+  const WorkingGroup& g = g_workingVisible[(size_t)r.index];
+  int W = m.W;
+  int cardH = workingCardH(g);
+  RECT card{m.pad, y, W - m.pad, y + cardH};
+  bool hoverGroup = r.key == g_hoverKey;
+  bool selGroup = r.key == g_selectedKey;
+  drawRoundRect(dc, card, S(10), g_th.card, selGroup ? g_th.borderSel : (hoverGroup ? g_th.borderHover : g_th.border), true);
+
+  int hh = groupHeaderH();
+  RECT hdr{card.left + S(4), card.top + S(4), card.right - S(4), card.top + hh};
+  if (hoverGroup || selGroup) {
+    drawRoundRect(dc, hdr, S(7), selGroup ? g_th.cardSel : g_th.cardHover, 0, false);
+  }
+
+  // env badge (top right)
+  std::wstring badge = envLabel(g.env);
+  int bw = textW(dc, badge, g_fBadge) + S(12);
+  int bh = S(17);
+  RECT br{card.right - S(10) - bw, card.top + S(10), card.right - S(10), card.top + S(10) + bh};
+  drawRoundRect(dc, br, S(5), g_th.cardHover, g_th.border, true);
+  drawText(dc, badge, br, g_fBadge, g_th.muted, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_END_ELLIPSIS);
+
+  // title + meta
+  RECT rt{card.left + S(12), card.top + S(8), br.left - S(6), card.top + S(28)};
+  drawText(dc, g.displayName, rt, g_fItemTitle, g_th.text, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
+
+  // elapsed since earliest working agent started
+  long long started = 0;
+  for (const auto& a : g.agents) {
+    if (a.startedAt > 0 && (started == 0 || a.startedAt < started)) started = a.startedAt;
+  }
+  std::wstring elapsed = started > 0 ? (L"已工作 " + formatElapsed(started)) : L"";
+  int ew = elapsed.empty() ? 0 : textW(dc, elapsed, g_fMeta);
+
+  std::wstring meta;
+  auto appendMeta = [&](const std::wstring& part) {
+    if (part.empty()) return;
+    if (!meta.empty()) meta += L" · ";
+    meta += part;
+  };
+  appendMeta(g.repo);
+  if (!g.branch.empty() && g.branch != L"HEAD") appendMeta(g.branch);
+  appendMeta(g.bot);
+  RECT rm{card.left + S(12), card.top + S(28), card.right - S(12) - (ew > 0 ? ew + S(8) : 0), card.top + S(46)};
+  drawText(dc, meta, rm, g_fMeta, g_th.dim, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
+  if (!elapsed.empty()) {
+    RECT re{card.right - S(12) - ew - S(2), card.top + S(28), card.right - S(12), card.top + S(46)};
+    drawText(dc, elapsed, re, g_fMeta, g_th.dim, DT_SINGLELINE | DT_VCENTER | DT_RIGHT);
+  }
+
+  int n = (int)g.agents.size();
+  if (n > 0) {
+    int divY = card.top + hh;
+    RECT div{card.left + S(12), divY, card.right - S(12), divY + 1};
+    fillColor(dc, div, g_th.border);
+    int arH = agentRowH();
+    for (int j = 0; j < n; j++) {
+      const WorkingAgent& a = g.agents[(size_t)j];
+      int ry = divY + 1 + j * arH;
+      RECT rr{card.left + S(4), ry, card.right - S(4), ry + arH};
+      std::wstring ak = L"wa:" + a.key;
+      bool hoverA = ak == g_hoverKey;
+      bool selA = ak == g_selectedKey;
+      if (hoverA || selA) drawRoundRect(dc, rr, S(7), selA ? g_th.cardSel : g_th.cardHover, 0, false);
+      drawDot(dc, rr.left + S(12), ry + arH / 2, S(4), g_th.green);
+
+      std::wstring right = a.agentType;
+      std::wstring el = formatElapsed(a.startedAt);
+      if (!el.empty()) {
+        if (!right.empty()) right += L" · ";
+        right += el;
+      }
+      int aw = std::min(textW(dc, right, g_fMeta), S(116));
+      RECT ro{rr.right - S(10) - aw, ry, rr.right - S(10), ry + arH};
+      drawText(dc, right, ro, g_fMeta, g_th.dim, DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_END_ELLIPSIS);
+      RECT ra{rr.left + S(24), ry, ro.left - S(8), ry + arH};
+      drawText(dc, a.title, ra, g_fItemSub, g_th.text, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
+    }
+  }
+}
+
+static void paintRow(HDC dc, const UiRow& r, int y, const Metrics& m) {
+  int W = m.W;
+  switch (r.kind) {
+    case UiRow::Tiles:
+      paintTiles(dc, y, m);
+      break;
+    case UiRow::Updated: {
+      if (g_ui.updatedAt > 0) {
+        RECT tr{m.pad + S(2), y, W - m.pad, y + S(18)};
+        drawText(dc, L"更新于 " + clockString(g_ui.updatedAt), tr, g_fMeta, g_th.dim,
+                 DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+      }
+      break;
+    }
+    case UiRow::Sec: {
+      std::wstring label;
+      switch (r.index) {
+        case 1: label = L"需要我 · " + std::to_wstring(r.sub); break;
+        case 2: label = L"未读 · " + std::to_wstring(r.sub); break;
+        case 3: label = L"工作中 · " + std::to_wstring(r.sub); break;
+        case 5: label = L"留档 · " + std::to_wstring(r.sub); break;
+        default: label = L"Bots · " + std::to_wstring(r.sub); break;
+      }
+      RECT tr{m.pad + S(2), y + S(6), W - m.pad, y + S(30)};
+      drawText(dc, label, tr, g_fSection, g_th.section, DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+      break;
+    }
+    case UiRow::More: {
+      bool hover = r.key == g_hoverKey;
+      std::wstring label = L"查看全部 " + std::to_wstring(r.sub);
+      int tw = textW(dc, label, g_fItemSub);
+      RECT tr{m.pad + S(2), y, m.pad + S(2) + tw + S(4), y + S(28)};
+      drawText(dc, label, tr, g_fItemSub, hover ? g_th.text : g_th.muted, DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+      RECT gr{m.pad + S(2) + tw + S(6), y, m.pad + S(2) + tw + S(24), y + S(28)};
+      drawGlyph(dc, L"\uE76C", gr, hover ? g_th.text : g_th.muted);
+      break;
+    }
+    case UiRow::Need: {
+      if (r.index < 0 || r.index >= (int)g_needsVisible.size()) break;
+      const NeedItem& it = g_needsVisible[(size_t)r.index];
+      int cardH = S(62);
+      RECT card{m.pad, y, W - m.pad, y + cardH};
+      bool hover = r.key == g_hoverKey;
+      bool sel = r.key == g_selectedKey;
+      drawRoundRect(dc, card, S(9), sel ? g_th.cardSel : (hover ? g_th.cardHover : g_th.card),
+                    sel ? g_th.borderSel : (hover ? g_th.borderHover : g_th.border), true);
+      COLORREF dotc = g_th.amber;
+      if (it.isAgent && it.state == L"blocked") dotc = g_th.red;
+      drawDot(dc, card.left + S(15), card.top + S(16), S(4), dotc);
+
+      RECT rt{card.left + S(26), card.top + S(6), card.right - S(12), card.top + S(26)};
+      drawText(dc, it.title, rt, g_fItemTitle, g_th.text, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
+      RECT rq{card.left + S(26), card.top + S(25), card.right - S(12), card.top + S(43)};
+      drawText(dc, it.question, rq, g_fItemSub, g_th.muted, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
+
+      std::wstring meta = (it.bot.empty() ? L"工作区" : it.bot) + L" · " + envLabel(it.env);
+      if (!it.number.empty()) meta += L" · #" + it.number;
+      else if (it.isAgent) meta += it.state == L"blocked" ? L" · 卡住了" : L" · 等你回应";
+      std::wstring ago = formatAgo(it.updatedAt);
+      RECT rm{card.left + S(26), card.top + S(42), card.right - S(12), card.top + S(58)};
+      if (!ago.empty()) {
+        int aw = textW(dc, ago, g_fMeta);
+        rm.right = card.right - S(12) - aw - S(8);
+        RECT ra{card.right - S(12) - aw - S(2), rm.top, card.right - S(12), rm.bottom};
+        drawText(dc, ago, ra, g_fMeta, g_th.dim, DT_SINGLELINE | DT_VCENTER | DT_RIGHT);
+      }
+      drawText(dc, meta, rm, g_fMeta, g_th.dim, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
+      break;
+    }
+    case UiRow::Seg: {
+      RECT box{m.pad, y + S(2), W - m.pad, y + S(30)};
+      drawRoundRect(dc, box, S(9), g_th.card, g_th.border, true);
+      int mid = (box.left + box.right) / 2;
+      for (int i = 0; i < 2; i++) {
+        RECT seg = (i == 0) ? RECT{box.left, box.top, mid, box.bottom} : RECT{mid, box.top, box.right, box.bottom};
+        bool active = (g_needsSeg == i);
+        bool hover = (g_hoverKey == L"seg:" + std::to_wstring(i));
+        RECT inner{seg.left + S(2), seg.top + S(2), seg.right - S(2), seg.bottom - S(2)};
+        if (active) drawRoundRect(dc, inner, S(7), g_th.cardSel, g_th.borderSel, true);
+        else if (hover) drawRoundRect(dc, inner, S(7), g_th.cardHover, 0, false);
+        std::wstring label = (i == 0 ? L"待处理 " : L"留档 ") + std::to_wstring(i == 0 ? g_countNeeds : g_countArchive);
+        HFONT f = active ? g_fTabActive : g_fTab;
+        COLORREF tc = active ? g_th.text : (hover ? g_th.textSoft : g_th.muted);
+        drawText(dc, label, seg, f, tc, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_END_ELLIPSIS);
+      }
+      break;
+    }
+    case UiRow::Chips: {
+      for (int i = 0; i < (int)g_chipRanges.size() && i < 6; i++) {
+        RECT cr{g_chipRanges[(size_t)i].first, y + S(3), g_chipRanges[(size_t)i].second, y + S(27)};
+        bool active = (g_archiveFilter == i);
+        bool hover = (g_hoverKey == L"chip:" + std::to_wstring(i));
+        COLORREF fill = active ? g_th.cardSel : (hover ? g_th.cardHover : g_th.card);
+        COLORREF border = active ? g_th.borderSel : (hover ? g_th.borderHover : g_th.border);
+        COLORREF tc = active ? g_th.text : (hover ? g_th.textSoft : g_th.muted);
+        drawRoundRect(dc, cr, S(12), fill, border, true);
+        drawText(dc, kChipLabels[i], cr, g_fMeta, tc, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_END_ELLIPSIS);
+      }
+      break;
+    }
+    case UiRow::Archive: {
+      if (r.index < 0 || r.index >= (int)g_archiveVisible.size()) break;
+      const ArchiveItem& it = g_archiveVisible[(size_t)r.index];
+      int cardH = S(62);
+      RECT card{m.pad, y, W - m.pad, y + cardH};
+      bool hover = r.key == g_hoverKey;
+      bool sel = r.key == g_selectedKey;
+      drawRoundRect(dc, card, S(9), sel ? g_th.cardSel : (hover ? g_th.cardHover : g_th.card),
+                    sel ? g_th.borderSel : (hover ? g_th.borderHover : g_th.border), true);
+      COLORREF bc = archiveStatusColor(it.status);
+      drawDot(dc, card.left + S(15), card.top + S(16), S(4), bc);
+
+      std::wstring badge = archiveStatusLabel(it.status);
+      int bw = textW(dc, badge, g_fBadge) + S(12);
+      int bh = S(17);
+      RECT br{card.right - S(10) - bw, card.top + S(8), card.right - S(10), card.top + S(8) + bh};
+      drawRoundRect(dc, br, S(5), g_th.cardHover, g_th.border, true);
+      drawText(dc, badge, br, g_fBadge, bc, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_END_ELLIPSIS);
+
+      RECT rt{card.left + S(26), card.top + S(6), br.left - S(6), card.top + S(26)};
+      drawText(dc, it.title, rt, g_fItemTitle, g_th.text, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
+      std::wstring sub = !it.closeNote.empty() ? it.closeNote : it.question;
+      RECT rs{card.left + S(26), card.top + S(25), card.right - S(12), card.top + S(43)};
+      drawText(dc, sub, rs, g_fItemSub, g_th.muted, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
+
+      std::wstring meta = (it.bot.empty() ? L"工作区" : it.bot) + L" · " + envLabel(it.env);
+      if (!it.number.empty()) meta += L" · #" + it.number;
+      std::wstring ago = formatAgo(it.status == L"done" || it.status == L"canceled" ? (it.closedAt ? it.closedAt : it.updatedAt) : it.updatedAt);
+      RECT rm{card.left + S(26), card.top + S(42), card.right - S(12), card.top + S(58)};
+      if (!ago.empty()) {
+        int aw = textW(dc, ago, g_fMeta);
+        rm.right = card.right - S(12) - aw - S(8);
+        RECT ra{card.right - S(12) - aw - S(2), rm.top, card.right - S(12), rm.bottom};
+        drawText(dc, ago, ra, g_fMeta, g_th.dim, DT_SINGLELINE | DT_VCENTER | DT_RIGHT);
+      }
+      drawText(dc, meta, rm, g_fMeta, g_th.dim, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
+      break;
+    }
+    case UiRow::Unread: {
+      if (r.index < 0 || r.index >= (int)g_unreadVisible.size()) break;
+      const UnreadRow& u = g_unreadVisible[(size_t)r.index];
+      int cardH = S(54);
+      RECT card{m.pad, y, W - m.pad, y + cardH};
+      bool hover = r.key == g_hoverKey;
+      bool sel = r.key == g_selectedKey;
+      drawRoundRect(dc, card, S(9), sel ? g_th.cardSel : (hover ? g_th.cardHover : g_th.card),
+                    sel ? g_th.borderSel : (hover ? g_th.borderHover : g_th.border), true);
+      drawDot(dc, card.left + S(15), card.top + S(17), S(4), g_th.blue);
+
+      std::wstring ago = formatAgo(u.lastActivityAt);
+      int aw = textW(dc, ago, g_fMeta);
+      RECT rt{card.left + S(26), card.top + S(6), card.right - S(12) - (aw > 0 ? aw + S(8) : 0), card.top + S(26)};
+      drawText(dc, u.displayName, rt, g_fItemTitle, g_th.text, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
+      if (!ago.empty()) {
+        RECT ra{card.right - S(12) - aw - S(2), card.top + S(6), card.right - S(12), card.top + S(26)};
+        drawText(dc, ago, ra, g_fMeta, g_th.dim, DT_SINGLELINE | DT_VCENTER | DT_RIGHT);
+      }
+
+      std::wstring sub;
+      if (u.env != L"local") sub = u.env;
+      auto appendPart = [&](const std::wstring& part) {
+        if (part.empty()) return;
+        if (!sub.empty()) sub += L" · ";
+        sub += part;
+      };
+      appendPart(u.preview);
+      if (sub.empty() || u.preview.empty()) appendPart(u.repo);
+      if (sub.empty()) sub = L"（暂无消息摘要）";
+      RECT rs{card.left + S(26), card.top + S(25), card.right - S(12), card.top + S(45)};
+      drawText(dc, sub, rs, g_fItemSub, g_th.muted, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
+      break;
+    }
+    case UiRow::WorkingGroupRow:
+      paintWorkingGroup(dc, r, y, m);
+      break;
+    case UiRow::WorkingAgentRow:
+      // painted inside the group pass; nothing standalone
+      break;
+    case UiRow::BotRow: {
+      if (r.index < 0 || r.index >= (int)g_botsVisible.size()) break;
+      const Bot& b = g_botsVisible[(size_t)r.index];
+      RECT rr{m.pad, y + S(1), W - m.pad, y + S(33)};
+      bool hover = r.key == g_hoverKey;
+      bool sel = r.key == g_selectedKey;
+      if (hover || sel) {
+        drawRoundRect(dc, rr, S(8), sel ? g_th.cardSel : g_th.cardHover, sel ? g_th.borderSel : g_th.borderHover, true);
+      }
+      COLORREF dotc = g_th.dim;
+      if (b.paused) dotc = g_th.dim;
+      else if (b.status == L"working") dotc = g_th.green;
+      else if (b.status == L"waiting" || b.hasNeeds) dotc = g_th.amber;
+      else if (b.unread) dotc = g_th.blue;
+      int cy = (rr.top + rr.bottom) / 2;
+      drawDot(dc, rr.left + S(15), cy, S(4), dotc);
+
+      RECT rn{rr.left + S(27), rr.top, rr.right - S(100), rr.bottom};
+      drawText(dc, b.name, rn, g_fBotName, b.paused ? g_th.muted : g_th.text,
+               DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
+
+      std::wstring right;
+      COLORREF rc = g_th.dim;
+      if (b.paused) { right = L"已暂停"; rc = g_th.dim; }
+      else if (b.status == L"working") { right = L"工作中"; rc = g_th.green; }
+      else if (b.status == L"waiting") { right = b.statusLabel; rc = g_th.amber; }
+      else if (b.hasNeeds) { right = L"等你拍板"; rc = g_th.amber; }
+      else if (b.unread) { right = L"新回复"; rc = g_th.blue; }
+      else { right = formatAgo(b.lastActivityAt); rc = g_th.dim; }
+      RECT rstat{rr.right - S(104), rr.top, rr.right - S(10), rr.bottom};
+      drawText(dc, right, rstat, g_fBotStatus, rc, DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_END_ELLIPSIS);
+      break;
+    }
+    case UiRow::Quiet: {
+      std::wstring msg;
+      switch (r.sub) {
+        case 0: msg = L"正在读取 Orca…"; break;
+        case 1: msg = L"没有需要你决定的事"; break;
+        case 2: msg = L"没有未读消息"; break;
+        case 3: msg = L"现在没有正在工作的 Agent"; break;
+        case 4: msg = L"没有匹配的结果"; break;
+        case 7: msg = L"正在读取留档…"; break;
+        default: msg = L"还没有 Bot"; break;
+      }
+      RECT tr{m.pad + S(2), y + S(2), W - m.pad, y + S(28)};
+      drawText(dc, msg, tr, g_fItemSub, g_th.dim, DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+      break;
+    }
+    case UiRow::QuietCard: {
+      RECT card{m.pad, y, W - m.pad, y + S(70)};
+      drawRoundRect(dc, card, S(10), g_th.card, g_th.border, true);
+      RECT r1{card.left + S(14), card.top + S(12), card.right - S(14), card.top + S(32)};
+      drawText(dc, L"一切安静 · 没有待办", r1, g_fItemTitle, g_th.textSoft, DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+      RECT r2{card.left + S(14), card.top + S(35), card.right - S(14), card.top + S(53)};
+      drawText(dc, L"Orca 有新动态时会自动出现在这里", r2, g_fMeta, g_th.dim,
+               DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+      break;
+    }
+    case UiRow::EmptyState: {
+      bool hasQuery = !trim(g_query).empty();
+      std::wstring title, hint;
+      if (hasQuery) {
+        title = L"没有匹配的结果";
+        hint = L"试试别的关键词，或按 Esc 清空搜索";
+      } else {
+        switch (r.sub) {
+          case 1: title = L"没有需要你决定的事"; hint = L"Orca 里有等你确认的条目时会出现在这里"; break;
+          case 2: title = L"没有未读消息"; hint = L"Bot 发来的新回复会出现在这里"; break;
+          case 3: title = L"现在没有正在工作的 Agent"; hint = L"Agent 开始工作后，可从卡片直接跳到对应标签页"; break;
+          case 5: title = L"留档还是空的"; hint = L"Bot 的已完成、已取消等条目会归档到这里"; break;
+          case 6: title = L"没有符合条件的留档"; hint = L"换个状态筛选试试"; break;
+          default: title = L"还没有 Bot"; hint = L"在 Orca 里创建 Bot 后会出现在这里"; break;
+        }
+      }
+      RECT rt{m.pad, y + S(44), W - m.pad, y + S(68)};
+      drawText(dc, title, rt, g_fEmptyTitle, g_th.textSoft, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_END_ELLIPSIS);
+      RECT rh{m.pad, y + S(70), W - m.pad, y + S(90)};
+      drawText(dc, hint, rh, g_fEmptyHint, g_th.dim, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_END_ELLIPSIS);
+      break;
+    }
+    case UiRow::Skeleton: {
+      RECT card{m.pad, y, W - m.pad, y + S(54)};
+      drawRoundRect(dc, card, S(9), g_th.card, g_th.border, true);
+      int iw = card.right - card.left;
+      RECT b1{card.left + S(14), card.top + S(14), card.left + S(14) + iw * 55 / 100, card.top + S(22)};
+      RECT b2{card.left + S(14), card.top + S(30), card.left + S(14) + iw * 80 / 100, card.top + S(38)};
+      drawRoundRect(dc, b1, S(4), g_th.cardHover, 0, false);
+      drawRoundRect(dc, b2, S(4), g_th.cardHover, 0, false);
+      break;
+    }
+    default:
+      break;
+  }
+}
+
+// Mini strip (collapsed) counter blocks: 需要我 = bell, 未读 = envelope, 工作中 = gears.
+static const wchar_t* kMiniIcon[3] = {L"\uEA8F", L"\uE715", L"\uE9F5"};
+static const int kMiniBlockTop = 48, kMiniBlockH = 52, kMiniBlockGap = 6;
+
+static int miniBlockAt(int x, int y, int W) {
+  if (x < S(6) || x > W - S(6)) return -1;
+  for (int i = 0; i < 3; i++) {
+    int t = S(kMiniBlockTop) + i * (S(kMiniBlockH) + S(kMiniBlockGap));
+    if (y >= t && y < t + S(kMiniBlockH)) return i;
+  }
+  return -1;
+}
+
+static void paintCollapsed(HDC dc, int W, int H) {
+  int bs = S(20);
+  RECT logo{(W - bs) / 2, S(10), (W - bs) / 2 + bs, S(10) + bs};
+  drawLogoVector(dc, logo, g_th.logoBg, g_th.logoFg);
+  int counts[3] = {g_countNeeds, g_countUnread, g_countWorking};
+  COLORREF colors[3] = {g_th.amber, g_th.blue, g_th.green};
+  int y = S(kMiniBlockTop);
+  int boxH = S(kMiniBlockH), gap = S(kMiniBlockGap);
+  for (int i = 0; i < 3; i++) {
+    RECT box{S(6), y, W - S(6), y + boxH};
+    drawRoundRect(dc, box, S(9), g_th.card, g_th.border, true);
+    COLORREF ic = counts[i] > 0 ? colors[i] : g_th.dim;
+    std::wstring s = std::to_wstring(counts[i]);
+    RECT rn{box.left, box.top + S(4), box.right, box.top + S(31)};
+    drawText(dc, s, rn, g_fTitle, ic, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+    RECT ri{box.left, box.top + S(31), box.right, box.bottom - S(2)};
+    drawGlyphFont(dc, g_fIconsMini, kMiniIcon[i], ri, ic);
+    y += boxH + gap;
+  }
+  if (g_dnd) {
+    RECT rd{S(6), H - S(66), W - S(6), H - S(38)};
+    drawGlyphFont(dc, g_fIconsMini, L"\uE7ED", rd, g_th.muted);
+  }
+  RECT ch{S(6), H - S(34), W - S(6), H - S(10)};
+  drawGlyph(dc, L"\uE76C", ch, g_th.muted);
+}
+
+static void paintAll(HDC dc, int W, int H) {
+  Metrics m = calcMetrics(W, H);
+
+  RECT full{0, 0, W, H};
+  FillRect(dc, &full, g_bgBrush);
+  RECT rb{W - 1, 0, W, H};
+  fillColor(dc, rb, g_th.border);
+  if (g_collapsed) {
+    g_notifyRect = {0, 0, 0, 0};
+    paintCollapsed(dc, W, H);
+    return;
+  }
+
+  // ----- header -----
+  {
+    int bs = S(18);
+    int top = (m.headerH - bs) / 2;
+    RECT logo{m.pad, top, m.pad + bs, top + bs};
+    drawLogoVector(dc, logo, g_th.logoBg, g_th.logoFg);
+
+    RECT tr{m.pad + bs + S(8), 0, W - S(122), m.headerH};
+    drawText(dc, L"Orca 指挥台", tr, g_fTitle, g_th.text, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
+
+    RECT closeR, pinR, refreshR, foldR;
+    headerButtons(W, m.headerH, &closeR, &pinR, &refreshR, &foldR);
+    struct Btn { int id; RECT r; const wchar_t* glyph; };
+    Btn btns[4] = {
+        {1, closeR, L"\uE8BB"},
+        {2, pinR, L"\uE718"},
+        {3, refreshR, L"\uE72C"},
+        {4, foldR, L"\uE76B"},
+    };
+    for (const auto& b : btns) {
+      bool hv = (g_hoverBtn == b.id);
+      if (hv) drawRoundRect(dc, b.r, S(6), b.id == 1 ? g_th.cardSel : g_th.cardHover, 0, false);
+      COLORREF ic = g_th.muted;
+      if (b.id == 1) ic = hv ? g_th.red : g_th.muted;
+      else if (b.id == 2) ic = g_topmost ? g_th.primary : g_th.muted;
+      else if (b.id == 3) ic = hv ? g_th.text : g_th.muted;
+      else if (b.id == 4) ic = hv ? g_th.text : g_th.muted;
+      drawGlyph(dc, b.glyph, b.r, ic);
+    }
+    RECT hl{0, m.headerH - 1, W, m.headerH};
+    fillColor(dc, hl, g_th.border);
+  }
+
+  // ----- tab bar -----
+  for (int i = 0; i < PAGE_COUNT; i++) {
+    RECT tab = tabRectReal(m, i);
+    bool active = (i == g_page);
+    bool hover = (g_hoverTab == i);
+    COLORREF fill = active ? g_th.cardSel : (hover ? g_th.cardHover : g_th.bg);
+    if (active || hover) drawRoundRect(dc, tab, S(8), fill, active ? g_th.border : 0, active);
+    std::wstring label = kTabLabels[i];
+    int count = tabCount(i);
+    HFONT f = active ? g_fTabActive : g_fTab;
+    COLORREF lc = active ? g_th.text : g_th.muted;
+    int lw = textW(dc, label, f);
+    std::wstring cs;
+    int cw = 0, gap = S(3);
+    if (count >= 0) {
+      cs = std::to_wstring(count);
+      cw = textW(dc, cs, f);
+    }
+    int total = lw + (cw > 0 ? gap + cw : 0);
+    int startX = tab.left + ((tab.right - tab.left) - total) / 2;
+    if (startX < tab.left + S(1)) startX = tab.left + S(1);
+    int saved = SaveDC(dc);
+    IntersectClipRect(dc, tab.left + S(1), tab.top, tab.right - S(1), tab.bottom);
+    RECT rl{startX, tab.top, startX + lw + S(2), tab.bottom};
+    drawText(dc, label, rl, f, lc, DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+    if (cw > 0) {
+      COLORREF cc = count > 0 ? tabAccent(i) : g_th.dim;
+      if (count > 0 && active && i == PAGE_BOTS) cc = g_th.muted;
+      RECT rc{startX + lw + gap, tab.top, startX + lw + gap + cw + S(2), tab.bottom};
+      drawText(dc, cs, rc, f, cc, DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+    }
+    RestoreDC(dc, saved);
+  }
+
+  // ----- search box frame -----
+  {
+    RECT sb{m.searchLeft, m.searchTop, m.searchLeft + m.searchW, m.searchTop + m.searchH};
+    COLORREF border = (g_editFocused || !g_query.empty()) ? g_th.borderHover : g_th.border;
+    drawRoundRect(dc, sb, S(8), g_th.inputBg, border, true);
+    RECT gr{sb.left + S(8), sb.top, sb.left + S(27), sb.bottom};
+    drawGlyph(dc, L"\uE721", gr, g_th.muted);
+  }
+
+  // ----- error strip -----
+  if (!g_ui.error.empty()) {
+    RECT er{m.pad + S(2), m.errTop, W - m.pad, m.errTop + m.errH};
+    drawText(dc, g_ui.error, er, g_fMeta, g_th.errFg, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
+  }
+
+  // ----- list -----
+  int saved = SaveDC(dc);
+  IntersectClipRect(dc, 0, m.listTop, W, m.listBottom);
+  for (const auto& r : g_rows) {
+    int y = m.listTop + r.y - g_scrollY;
+    if (y + r.h < m.listTop || y > m.listBottom) continue;
+    paintRow(dc, r, y, m);
+  }
+  ScrollInfo si = scrollInfo(m, H);
+  if (si.visible) {
+    drawRoundRect(dc, si.thumb, (si.thumb.right - si.thumb.left) / 2 + 1, g_th.scrollThumb, 0, false);
+  }
+  RestoreDC(dc, saved);
+
+  // ----- notification banner (top of list, overlay) -----
+  g_notifyRect = {0, 0, 0, 0};
+  if (!g_notify.empty() && GetTickCount64() < g_notifyUntil) {
+    int th = S(30);
+    int maxW = W - 2 * m.pad;
+    int tw = textW(dc, g_notify, g_fToast);
+    int w = tw + S(24);
+    if (w > maxW) w = maxW;
+    RECT nr{m.pad, m.listTop + S(2), m.pad + w, m.listTop + S(2) + th};
+    drawRoundRect(dc, nr, S(8), g_th.primary, 0, false);
+    drawText(dc, g_notify, nr, g_fToast, g_th.primaryFg, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_END_ELLIPSIS);
+    g_notifyRect = nr;
+  }
+
+  // ----- status bar -----
+  {
+    int stop = m.statusTop;
+    RECT tl{0, stop, W, stop + 1};
+    fillColor(dc, tl, g_th.border);
+    int cy = stop + 1 + (m.statusH - 1) / 2;
+    int x = m.pad;
+    std::wstring up = g_ui.updatedAt > 0 ? (L"更新于 " + clockString(g_ui.updatedAt)) : L"更新中…";
+    int uw = textW(dc, up, g_fMeta);
+    RECT ru{x, stop + 1, x + uw + S(2), stop + m.statusH};
+    drawText(dc, up, ru, g_fMeta, g_th.dim, DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+    x += uw + S(10);
+    for (const auto& e : g_ui.envHealth) {
+      if (x > W - S(110)) break;
+      std::wstring lab = envLabel(e.first);
+      int lw = textW(dc, lab, g_fMeta);
+      RECT rl{x, stop + 1, x + lw + S(2), stop + m.statusH};
+      drawText(dc, lab, rl, g_fMeta, g_th.muted, DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+      x += lw + S(4);
+      drawDot(dc, x + S(3), cy, S(3), e.second ? g_th.green : g_th.red);
+      x += S(10);
+    }
+    std::wstring right = L"今日完成 " + std::to_wstring(g_todayDone);
+    if (g_dnd) right += L" · 静音";
+    int rw = textW(dc, right, g_fMeta);
+    RECT rr{W - m.pad - rw - S(2), stop + 1, W - m.pad, stop + m.statusH};
+    drawText(dc, right, rr, g_fMeta, g_th.dim, DT_SINGLELINE | DT_VCENTER | DT_RIGHT);
+  }
+
+  // ----- toast -----
+  if (!g_toast.empty() && GetTickCount64() < g_toastUntil) {
+    int tw = textW(dc, g_toast, g_fToast);
+    int th = S(28);
+    int w = tw + S(26);
+    if (w > W - S(16)) w = W - S(16);
+    RECT tr{(W - w) / 2, m.listBottom - th - S(4), (W - w) / 2 + w, m.listBottom - S(4)};
+    drawRoundRect(dc, tr, th / 2, g_th.toastBg, 0, false);
+    drawText(dc, g_toast, tr, g_fToast, g_th.toastFg, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_END_ELLIPSIS);
+  }
+}
+
+// =====================================================================
+// Actions: page switching, async jumps, appearance
+// =====================================================================
+
+// =====================================================================
+// Orca window detection + AppBar docking
+// =====================================================================
+
+static bool processExeIsOrca(DWORD pid) {
+  HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+  if (!h) return false;
+  wchar_t buf[MAX_PATH];
+  DWORD n = MAX_PATH;
+  bool ok = QueryFullProcessImageNameW(h, 0, buf, &n) != 0;
+  CloseHandle(h);
+  if (!ok) return false;
+  const wchar_t* base = wcsrchr(buf, L'\\');
+  base = base ? base + 1 : buf;
+  return _wcsicmp(base, L"Orca.exe") == 0;
+}
+
+struct OrcaWinSearch {
+  HWND best = nullptr;
+  long long bestArea = 0;
+};
+
+static BOOL CALLBACK orcaWinEnumProc(HWND h, LPARAM lp) {
+  OrcaWinSearch* s = (OrcaWinSearch*)lp;
+  if (!IsWindowVisible(h)) return TRUE;
+  if (GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) return TRUE;
+  wchar_t cls[64];
+  if (!GetClassNameW(h, cls, 64) || wcscmp(cls, L"Chrome_WidgetWin_1") != 0) return TRUE;
+  DWORD pid = 0;
+  GetWindowThreadProcessId(h, &pid);
+  if (!pid || pid == GetCurrentProcessId()) return TRUE;
+  if (!processExeIsOrca(pid)) return TRUE;
+  WINDOWPLACEMENT wp{};
+  wp.length = sizeof(wp);
+  RECT r{};
+  if (!GetWindowPlacement(h, &wp) || !GetWindowRect(h, &r)) return TRUE;
+  // Use the restored rect so a minimized main window still counts; overlays like "Orca Pet" are tiny.
+  RECT nr = wp.rcNormalPosition;
+  long long area = (long long)(nr.right - nr.left) * (nr.bottom - nr.top);
+  if (area > s->bestArea) {
+    s->bestArea = area;
+    s->best = h;
+  }
+  return TRUE;
+}
+
+static HWND findOrcaMainWindow() {
+  OrcaWinSearch s;
+  EnumWindows(orcaWinEnumProc, (LPARAM)&s);
+  return s.best;
+}
+
+// Orca is a frameless Electron (Chromium) window: when maximized, Chromium forces it to cover
+// the whole monitor and ignores both the AppBar work area and SetWindowPos. So a maximize is
+// turned into a normal window that fills the work area left beside the panel; we keep tracking
+// that window and follow work-area changes (collapse/expand) until the user moves/resizes it.
+static bool g_fittingOrca = false;
+static bool g_orcaFitted = false;
+static int g_refitTries = 0;
+static RECT g_fittedRect{0, 0, 0, 0};
+
+static bool rectNear(const RECT& a, const RECT& b) {
+  return abs(a.left - b.left) <= 1 && abs(a.top - b.top) <= 1 && abs(a.right - b.right) <= 1 &&
+         abs(a.bottom - b.bottom) <= 1;
+}
+
+static void fitMaximizedOrca() {
+  if (!g_hwnd || g_fittingOrca || !g_appBarRegistered) return;
+  HWND ow = g_orcaHwnd;
+  if (!ow || !IsWindow(ow)) {
+    ow = findOrcaMainWindow();
+    g_orcaHwnd = ow;
+    if (ow) g_orcaSeen = true;
+  }
+  if (!ow || IsIconic(ow)) return;
+  HMONITOR hm = MonitorFromWindow(ow, MONITOR_DEFAULTTOPRIMARY);
+  MONITORINFO mi{};
+  mi.cbSize = sizeof(mi);
+  if (!hm || !GetMonitorInfoW(hm, &mi)) return;
+  RECT t = mi.rcWork;
+  if (t.right - t.left < 200 || t.bottom - t.top < 200) return;
+  RECT r{};
+  if (!GetWindowRect(ow, &r)) return;
+  if (IsZoomed(ow)) {
+    g_fittingOrca = true;
+    ShowWindow(ow, SW_RESTORE);
+    SetWindowPos(ow, nullptr, t.left, t.top, t.right - t.left, t.bottom - t.top,
+                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    g_fittingOrca = false;
+    g_orcaFitted = true;
+    g_fittedRect = t;
+    g_refitTries = 0;
+    logLine(L"fit orca rc=" + std::to_wstring(t.left) + L"," + std::to_wstring(t.top) + L"," + std::to_wstring(t.right) +
+            L"," + std::to_wstring(t.bottom));
+    return;
+  }
+  if (!g_orcaFitted) return;
+  if (rectNear(r, t)) {
+    g_fittedRect = t;
+    g_refitTries = 0;
+    return;
+  }
+  if (rectNear(r, g_fittedRect)) {
+    // Work area changed (panel collapsed/expanded, zoom, taskbar): keep Orca beside the panel.
+    // A refit issued right after ABM_SETPOS can be undone by Chromium while it handles the work-area
+    // change, so retry on later ticks (g_fittedRect only advances once the move is confirmed).
+    if (g_refitTries >= 12) {
+      logLine(L"untrack orca");
+      g_orcaFitted = false;
+      g_refitTries = 0;
+      return;
+    }
+    g_fittingOrca = true;
+    SetWindowPos(ow, nullptr, t.left, t.top, t.right - t.left, t.bottom - t.top,
+                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    g_fittingOrca = false;
+    g_refitTries++;
+    logLine(L"refit orca rc=" + std::to_wstring(t.left) + L"," + std::to_wstring(t.top) + L"," + std::to_wstring(t.right) +
+            L"," + std::to_wstring(t.bottom) + L" try=" + std::to_wstring(g_refitTries));
+    return;
+  }
+  // User moved or resized the window: stop tracking it.
+  logLine(L"untrack orca");
+  g_orcaFitted = false;
+  g_refitTries = 0;
+}
+
+static bool g_inPlace = false;
+
+// Places the window at the rectangle reserved by our AppBar (monitor top .. taskbar top).
+// The shell may move AppBar windows into the new work area right after ABM_SETPOS; the
+// WM_WINDOWPOSCHANGED handler posts WM_APP_DOCKFIX to snap the window back.
+static void placePanelWindow() {
+  if (!g_hwnd || g_inPlace || !g_appBarRegistered) return;
+  if (g_lastAppBarRc.right <= g_lastAppBarRc.left) return;
+  g_inPlace = true;
+  int top = 0, bottom = 0;
+  HMONITOR hm = MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTOPRIMARY);
+  MONITORINFO mi{};
+  mi.cbSize = sizeof(mi);
+  if (hm && GetMonitorInfoW(hm, &mi)) {
+    top = mi.rcMonitor.top;
+    bottom = mi.rcWork.bottom > top ? mi.rcWork.bottom : mi.rcMonitor.bottom;
+  } else {
+    RECT wa{};
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    top = wa.top;
+    bottom = wa.bottom;
+  }
+  int left = g_lastAppBarRc.left;
+  int width = g_lastAppBarRc.right - g_lastAppBarRc.left;
+  int height = bottom - top;
+  RECT wr{};
+  GetWindowRect(g_hwnd, &wr);
+  if (wr.left != left || wr.top != top || wr.right - wr.left != width || wr.bottom - wr.top != height) {
+    SetWindowPos(g_hwnd, nullptr, left, top, width, height, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
+  }
+  g_inPlace = false;
+}
+
+static void applyAppBarPos() {
+  if (!g_hwnd || g_inAppBarPos) return;
+  g_inAppBarPos = true;
+  APPBARDATA abd{};
+  abd.cbSize = sizeof(abd);
+  abd.hWnd = g_hwnd;
+  if (!g_appBarRegistered && SHAppBarMessage(ABM_NEW, &abd)) g_appBarRegistered = true;
+  HMONITOR hm = MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTOPRIMARY);
+  MONITORINFO mi{};
+  mi.cbSize = sizeof(mi);
+  if (!hm || !GetMonitorInfoW(hm, &mi)) {
+    RECT wa{};
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    mi.rcMonitor = wa;
+    mi.rcWork = wa;
+  }
+  int w = S(g_collapsed ? 48 : 320);
+  abd.uEdge = ABE_LEFT;
+  abd.rc.left = mi.rcMonitor.left;
+  abd.rc.top = mi.rcMonitor.top;
+  abd.rc.right = mi.rcMonitor.left + w;
+  abd.rc.bottom = mi.rcMonitor.bottom;
+  SHAppBarMessage(ABM_QUERYPOS, &abd);
+  abd.rc.right = abd.rc.left + w;
+  bool changed = !EqualRect(&abd.rc, &g_lastAppBarRc);
+  if (changed) {
+    SHAppBarMessage(ABM_SETPOS, &abd);
+    g_lastAppBarRc = abd.rc;
+  }
+  placePanelWindow();
+  fitMaximizedOrca();
+  if (changed) {
+    logLine(L"dock rc=" + std::to_wstring(abd.rc.left) + L"," + std::to_wstring(abd.rc.top) + L"," +
+            std::to_wstring(abd.rc.right) + L"," + std::to_wstring(abd.rc.bottom));
+  }
+  g_inAppBarPos = false;
+}
+
+static void removeAppBar() {
+  if (!g_appBarRegistered || !g_hwnd) return;
+  APPBARDATA abd{};
+  abd.cbSize = sizeof(abd);
+  abd.hWnd = g_hwnd;
+  SHAppBarMessage(ABM_REMOVE, &abd);
+  g_appBarRegistered = false;
+  g_lastAppBarRc = {0, 0, 0, 0};
+  // Panel is exiting: undo our pseudo-maximize (bring Orca back to a real maximized window).
+  if (g_orcaHwnd && IsWindow(g_orcaHwnd) && !IsIconic(g_orcaHwnd)) {
+    if (g_orcaFitted && !IsZoomed(g_orcaHwnd)) {
+      ShowWindow(g_orcaHwnd, SW_MAXIMIZE);
+      logLine(L"restore orca maximize");
+    } else if (IsZoomed(g_orcaHwnd)) {
+      HMONITOR hm = MonitorFromWindow(g_orcaHwnd, MONITOR_DEFAULTTOPRIMARY);
+      MONITORINFO mi{};
+      mi.cbSize = sizeof(mi);
+      if (hm && GetMonitorInfoW(hm, &mi)) {
+        RECT t = mi.rcMonitor;
+        SetWindowPos(g_orcaHwnd, nullptr, t.left, t.top, t.right - t.left, t.bottom - t.top,
+                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+      }
+    }
+  }
+  g_orcaFitted = false;
+}
+
+static void savePageState() {
+  std::string s = "{\"page\":" + std::to_string(g_page) +
+                  ",\"collapsed\":" + (g_collapsed ? "1" : "0") +
+                  ",\"dnd\":" + (g_dnd ? "1" : "0") +
+                  ",\"sound\":" + (g_soundOn ? "1" : "0") +
+                  ",\"follow\":" + (g_autoStart ? "1" : "0") + "}\n";
+  std::wstring path = logDir() + L"\\state.json";
+  HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL,
+                         nullptr);
+  if (h != INVALID_HANDLE_VALUE) {
+    DWORD w = 0;
+    WriteFile(h, s.data(), (DWORD)s.size(), &w, nullptr);
+    CloseHandle(h);
+  }
+}
+
+static void loadPageState() {
+  std::wstring path = logDir() + L"\\state.json";
+  HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                         OPEN_EXISTING, 0, nullptr);
+  if (h == INVALID_HANDLE_VALUE) return;
+  char buf[512];
+  DWORD n = 0;
+  if (ReadFile(h, buf, sizeof(buf) - 1, &n, nullptr)) {
+    buf[n] = 0;
+    JValue j;
+    if (parseJson(utf8ToWide(std::string(buf, n)), j)) {
+      int p = (int)j.getNum(L"page", 0);
+      if (p >= 0 && p < PAGE_COUNT) g_page = p;
+      g_collapsed = j.getNum(L"collapsed", 0) != 0;
+      g_dnd = j.getNum(L"dnd", 0) != 0;
+      g_soundOn = j.getNum(L"sound", 0) != 0;
+      if (j.get(L"follow")) {
+        g_autoStart = j.getNum(L"follow", 0) != 0;
+        g_followStateLoaded = true;
+      }
+    }
+  }
+  CloseHandle(h);
+}
+
+static void clearSearch() {
+  g_query.clear();
+  g_selectedKey.clear();
+  if (g_searchEdit) {
+    g_placeholderActive = true;
+    SetWindowTextW(g_searchEdit, kPlaceholder);
+  }
+}
+
+static void switchPage(int p) {
+  if (p < 0 || p >= PAGE_COUNT) return;
+  bool changed = (p != g_page);
+  bool hadQuery = !g_query.empty();
+  if (!changed && !hadQuery) return;
+  g_page = p;
+  if (hadQuery) {
+    clearSearch();
+    if (g_editFocused) SetFocus(g_hwnd);
+  }
+  g_scrollY = 0;
+  g_hoverKey.clear();
+  g_hoverTab = -1;
+  savePageState();
+  RebuildLayout();
+  if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
+  logLine(L"page " + std::to_wstring(p));
+}
+
+static std::wstring findBotId(const std::wstring& env, const std::wstring& bot) {
+  for (const auto& b : g_ui.bots) {
+    if (b.env == env && b.name == bot) return b.id;
+  }
+  return L"";
+}
+
+struct OpenStep {
+  bool isLink = false;
+  std::vector<std::wstring> args;
+  std::wstring url;
+};
+
+struct OpenJob {
+  std::wstring label;
+  std::vector<OpenStep> steps;
+  HWND hwnd;
+};
+
+struct JumpTarget {
+  std::wstring env, bot, botId, sessionId, worktreeId, workspaceKind;
+  bool preferWorkspace = false;
+};
+
+static OpenStep makeLinkStep(const std::wstring& url) {
+  OpenStep s;
+  s.isLink = true;
+  s.url = url;
+  return s;
+}
+
+static std::vector<OpenStep> buildJumpSteps(const JumpTarget& t) {
+  std::vector<OpenStep> steps;
+  bool local = t.env.empty() || t.env == L"local";
+  bool isGit = t.workspaceKind == L"git";
+  bool hasBotChat = local && !t.bot.empty() && !t.sessionId.empty();
+  bool hasActivate = isGit && !t.worktreeId.empty();
+  bool hasLink = !t.botId.empty();
+
+  auto addBotChat = [&]() {
+    OpenStep s;
+    s.args = {L"bot", L"chats", L"open", t.sessionId, L"--bot", t.bot, L"--focus", L"--json"};
+    steps.push_back(std::move(s));
+  };
+  auto addActivate = [&]() {
+    OpenStep s;
+    s.args = {L"worktree", L"activate", L"--worktree", L"id:" + t.worktreeId};
+    if (!local) {
+      s.args.push_back(L"--environment");
+      s.args.push_back(t.env);
+    }
+    s.args.push_back(L"--json");
+    steps.push_back(std::move(s));
+  };
+  auto addLink = [&]() {
+    if (!hasLink) return;
+    steps.push_back(makeLinkStep(botDeepLink(t.botId)));
+  };
+
+  if (t.preferWorkspace) {
+    if (hasActivate) addActivate();
+    if (hasBotChat) addBotChat();
+    addLink();
+  } else {
+    if (hasBotChat) addBotChat();
+    if (hasActivate) addActivate();
+    addLink();
+  }
+  return steps;
+}
+
+static std::wstring joinArgs(const std::vector<std::wstring>& args) {
+  std::wstring out;
+  for (const auto& a : args) {
+    if (!out.empty()) out += L" ";
+    out += a;
+  }
+  return out;
+}
+
+static DWORD WINAPI openJobThread(LPVOID p) {
+  OpenJob* job = (OpenJob*)p;
+  std::wstring lastErr = L"缺少跳转信息";
+  bool done = false;
+  for (const auto& s : job->steps) {
+    ULONGLONG t0 = GetTickCount64();
+    if (s.isLink) {
+      bool ok = openDeepLink(s.url);
+      ULONGLONG dt = GetTickCount64() - t0;
+      logLine(L"open " + job->label + L" link=" + s.url + L" ok=" + (ok ? L"1" : L"0") +
+              L" ms=" + std::to_wstring(dt));
+      if (ok) {
+        done = true;
+        break;
+      }
+      lastErr = L"无法唤起 Orca";
+    } else {
+      CliResult r = runOrca(s.args, 8000);
+      JValue res;
+      std::wstring err;
+      bool ok = r.ok && !r.timedOut && r.exitCode == 0 && parseCliEnvelope(r.out, res, err);
+      if (r.timedOut) err = L"Orca 响应超时";
+      else if (!r.ok) err = r.err.empty() ? L"无法运行 orca" : r.err;
+      ULONGLONG dt = GetTickCount64() - t0;
+      logLine(L"open " + job->label + L" cli=" + joinArgs(s.args) + L" ok=" + (ok ? L"1" : L"0") +
+              L" ms=" + std::to_wstring(dt) + (ok ? L"" : L" err=" + firstLine(err, 80)));
+      if (ok) {
+        done = true;
+        break;
+      }
+      if (!err.empty()) lastErr = err;
+    }
+  }
+  if (!done && job->hwnd) {
+    std::wstring* msg = new std::wstring(L"无法跳转：" + firstLine(lastErr, 40));
+    if (!PostMessageW(job->hwnd, WM_APP_TOAST, 0, (LPARAM)msg)) delete msg;
+  }
+  if (job->hwnd) PostMessageW(job->hwnd, WM_APP_OPEN_DONE, 0, 0);
+  delete job;
+  return 0;
+}
+
+static void scheduleReconcile() {
+  if (g_hwnd) SetTimer(g_hwnd, TIMER_RECONCILE, 1100, nullptr);
+}
+
+// Returns the tab index within a working-group card under screen y, or -1.
+static int agentIndexAt(const UiRow& row, int rowScreenY, int y) {
+  if (row.index < 0 || row.index >= (int)g_workingVisible.size()) return -1;
+  const WorkingGroup& g = g_workingVisible[(size_t)row.index];
+  int rel = y - rowScreenY;
+  if (rel >= workingCardH(g)) return -1;
+  rel -= groupHeaderH() + 1;
+  if (rel < 0) return -1;
+  int j = rel / agentRowH();
+  if (j < 0 || j >= (int)g.agents.size()) return -1;
+  return j;
+}
+
+static bool startOpenJob(const std::wstring& label, std::vector<OpenStep> steps) {
+  if (steps.empty()) {
+    showToast(L"缺少跳转信息，无法打开");
+    return false;
+  }
+  OpenJob* job = new OpenJob{label, std::move(steps), g_hwnd};
+  HANDLE t = CreateThread(nullptr, 0, openJobThread, job, 0, nullptr);
+  if (t) {
+    CloseHandle(t);
+    scheduleReconcile();
+    return true;
+  }
+  delete job;
+  showToast(L"无法启动跳转");
+  return false;
+}
+
+static void jumpTo(const std::wstring& key, const std::wstring& label, JumpTarget t) {
+  std::vector<OpenStep> steps = buildJumpSteps(t);
+  if (steps.empty()) {
+    showToast(L"缺少跳转信息，无法打开");
+    return;
+  }
+  if (!key.empty()) {
+    g_selectedKey = key;
+    if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
+  }
+  startOpenJob(label, std::move(steps));
+}
+
+static void handleRowClick(const UiRow& r, int x, int y, const Metrics& m) {
+  if (r.kind == UiRow::WorkingGroupRow) {
+    int rowScreenY = m.listTop + r.y - g_scrollY;
+    int aj = agentIndexAt(r, rowScreenY, y);
+    if (aj >= 0) {
+      const WorkingGroup& g = g_workingVisible[(size_t)r.index];
+      const WorkingAgent& a = g.agents[(size_t)aj];
+      JumpTarget t;
+      t.env = g.env;
+      t.bot = g.bot;
+      t.botId = g.botId.empty() ? findBotId(g.env, g.bot) : g.botId;
+      t.sessionId = a.sessionId;
+      t.worktreeId = g.worktreeId;
+      t.workspaceKind = g.workspaceKind;
+      t.preferWorkspace = false;
+      jumpTo(L"wa:" + a.key, L"agent " + firstLine(a.title, 24), t);
+      return;
+    }
+  }
+  switch (r.kind) {
+    case UiRow::Tiles: {
+      int ti = tileAt(x, m);
+      if (ti == 0) switchPage(PAGE_NEEDS);
+      else if (ti == 1) switchPage(PAGE_UNREAD);
+      else if (ti == 2) switchPage(PAGE_WORKING);
+      break;
+    }
+    case UiRow::More:
+      switchPage(r.index);
+      break;
+    case UiRow::Need: {
+      if (r.index < 0 || r.index >= (int)g_needsVisible.size()) return;
+      const NeedItem& it = g_needsVisible[(size_t)r.index];
+      std::wstring botId = it.botId.empty() ? findBotId(it.env, it.bot) : it.botId;
+      if (it.isAgent) {
+        JumpTarget t;
+        t.env = it.env;
+        t.bot = it.bot;
+        t.botId = botId;
+        t.sessionId = it.sessionId;
+        t.worktreeId = it.worktreeId;
+        t.workspaceKind = it.workspaceKind;
+        t.preferWorkspace = false;
+        jumpTo(r.key, L"need " + it.bot + L" agent", t);
+      } else {
+        if (botId.empty()) {
+          showToast(L"缺少 Bot 信息，无法打开");
+          return;
+        }
+        g_selectedKey = r.key;
+        InvalidateRect(g_hwnd, nullptr, FALSE);
+        startOpenJob(L"need " + it.bot + (it.number.empty() ? L"" : L" #" + it.number),
+                     {makeLinkStep(botDeepLink(botId, it.number))});
+      }
+      break;
+    }
+    case UiRow::Archive: {
+      if (r.index < 0 || r.index >= (int)g_archiveVisible.size()) return;
+      ArchiveItem it = g_archiveVisible[(size_t)r.index];
+      std::wstring botId = it.botId.empty() ? findBotId(it.env, it.bot) : it.botId;
+      if (botId.empty()) {
+        showToast(L"缺少 Bot 信息，无法打开");
+        return;
+      }
+      g_selectedKey = r.key;
+      InvalidateRect(g_hwnd, nullptr, FALSE);
+      startOpenJob(L"archive " + it.bot + (it.number.empty() ? L"" : L" #" + it.number),
+                   {makeLinkStep(botDeepLink(botId, it.number))});
+      break;
+    }
+    case UiRow::Seg: {
+      int si = segAt(x, m);
+      if (si < 0 || si == g_needsSeg) return;
+      g_needsSeg = si;
+      g_scrollY = 0;
+      g_hoverKey.clear();
+      g_selectedKey.clear();
+      RebuildLayout();
+      InvalidateRect(g_hwnd, nullptr, FALSE);
+      logLine(L"needs seg " + std::to_wstring(si));
+      break;
+    }
+    case UiRow::Chips: {
+      int ci = chipAt(x);
+      if (ci < 0 || ci == g_archiveFilter) return;
+      g_archiveFilter = ci;
+      g_scrollY = 0;
+      g_hoverKey.clear();
+      g_selectedKey.clear();
+      RebuildLayout();
+      InvalidateRect(g_hwnd, nullptr, FALSE);
+      break;
+    }
+    case UiRow::Unread: {
+      if (r.index < 0 || r.index >= (int)g_unreadVisible.size()) return;
+      const UnreadRow& u = g_unreadVisible[(size_t)r.index];
+      std::wstring botId = u.botId.empty() ? findBotId(u.env, u.bot) : u.botId;
+      JumpTarget t;
+      t.env = u.env;
+      t.bot = u.bot;
+      t.botId = botId;
+      t.sessionId = u.sessionId;
+      t.worktreeId = u.worktreeId;
+      t.workspaceKind = u.workspaceKind;
+      t.preferWorkspace = false;
+      std::vector<OpenStep> steps = buildJumpSteps(t);
+      if (steps.empty()) {
+        showToast(L"缺少 Bot 信息，无法打开");
+        return;
+      }
+      // Optimistic: remove from unread immediately, reconcile with the server shortly after.
+      g_hideUnread[u.key] = GetTickCount64() + 6000;
+      g_selectedKey.clear();
+      RebuildLayout();
+      InvalidateRect(g_hwnd, nullptr, FALSE);
+      startOpenJob(L"unread " + u.displayName, std::move(steps));
+      break;
+    }
+    case UiRow::BotRow: {
+      if (r.index < 0 || r.index >= (int)g_botsVisible.size()) return;
+      const Bot& b = g_botsVisible[(size_t)r.index];
+      if (b.id.empty()) {
+        showToast(L"缺少 Bot ID，无法打开");
+        return;
+      }
+      g_selectedKey = r.key;
+      InvalidateRect(g_hwnd, nullptr, FALSE);
+      startOpenJob(L"bot " + b.name, {makeLinkStep(botDeepLink(b.id))});
+      break;
+    }
+    case UiRow::WorkingGroupRow: {
+      if (r.index < 0 || r.index >= (int)g_workingVisible.size()) return;
+      const WorkingGroup& g = g_workingVisible[(size_t)r.index];
+      JumpTarget t;
+      t.env = g.env;
+      t.bot = g.bot;
+      t.botId = g.botId.empty() ? findBotId(g.env, g.bot) : g.botId;
+      t.worktreeId = g.worktreeId;
+      t.workspaceKind = g.workspaceKind;
+      if (!g.agents.empty()) t.sessionId = g.agents.front().sessionId;
+      t.preferWorkspace = true;
+      jumpTo(r.key, L"workspace " + g.displayName, t);
+      break;
+    }
+    case UiRow::WorkingAgentRow: {
+      if (r.index < 0 || r.index >= (int)g_workingVisible.size()) return;
+      const WorkingGroup& g = g_workingVisible[(size_t)r.index];
+      if (r.sub < 0 || r.sub >= (int)g.agents.size()) return;
+      const WorkingAgent& a = g.agents[(size_t)r.sub];
+      JumpTarget t;
+      t.env = g.env;
+      t.bot = g.bot;
+      t.botId = g.botId.empty() ? findBotId(g.env, g.bot) : g.botId;
+      t.sessionId = a.sessionId;
+      t.worktreeId = g.worktreeId;
+      t.workspaceKind = g.workspaceKind;
+      t.preferWorkspace = false;
+      jumpTo(L"wa:" + a.key, L"agent " + firstLine(a.title, 24), t);
+      break;
+    }
+    default:
+      break;
+  }
+}
+
+static void toggleTopmost() {
+  g_topmost = !g_topmost;
+  if (g_hwnd) {
+    SetWindowPos(g_hwnd, g_topmost ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    InvalidateRect(g_hwnd, nullptr, FALSE);
+  }
+  logLine(g_topmost ? L"pin on" : L"pin off");
+}
+
+static void resizeWindowForScale();
+static void manualRefresh();
+
+static void stopFlash() {
+  if (!g_hwnd) return;
+  FLASHWINFO fwi{};
+  fwi.cbSize = sizeof(fwi);
+  fwi.hwnd = g_hwnd;
+  fwi.dwFlags = FLASHW_STOP;
+  FlashWindowEx(&fwi);
+}
+
+static void dismissNotify() {
+  g_notify.clear();
+  g_notifyUntil = 0;
+  g_notifyTargetPage = -1;
+  g_notifyRect = {0, 0, 0, 0};
+  stopFlash();
+}
+
+static void toggleCollapsed() {
+  g_collapsed = !g_collapsed;
+  if (g_collapsed) {
+    if (g_searchEdit && GetFocus() == g_searchEdit) SetFocus(g_hwnd);
+    if (g_searchEdit) ShowWindow(g_searchEdit, SW_HIDE);
+    g_hoverKey.clear();
+    g_hoverBtn = 0;
+    g_hoverTab = -1;
+    g_selectedKey.clear();
+  } else {
+    if (g_searchEdit) {
+      ShowWindow(g_searchEdit, SW_SHOW);
+      positionControls();
+    }
+  }
+  savePageState();
+  resizeWindowForScale();
+  RebuildLayout();
+  if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
+  logLine(g_collapsed ? L"collapse" : L"expand");
+}
+
+static void toggleDnd() {
+  g_dnd = !g_dnd;
+  if (g_dnd) dismissNotify();
+  savePageState();
+  showToast(g_dnd ? L"免打扰已开启" : L"免打扰已关闭");
+  logLine(g_dnd ? L"dnd on" : L"dnd off");
+}
+
+static void toggleSound() {
+  g_soundOn = !g_soundOn;
+  savePageState();
+  showToast(g_soundOn ? L"提示音已开启" : L"提示音已关闭");
+  if (g_soundOn) MessageBeep(MB_ICONASTERISK);
+  logLine(g_soundOn ? L"sound on" : L"sound off");
+}
+
+static const wchar_t* kRunKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+static const wchar_t* kRunName = L"OrcaFocusPanel";
+static const wchar_t* kFollowFlag = L"--follow";
+static const wchar_t* kFollowMutex = L"Local\\OrcaFocusPanelFollow";
+static const wchar_t* kPanelMutex = L"Local\\OrcaFocusPanelSingleInstance";
+
+static bool followWantValue(std::wstring& out) {
+  wchar_t exe[MAX_PATH];
+  DWORD n = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+  if (n == 0 || n >= MAX_PATH) return false;
+  out = L"\"" + std::wstring(exe) + L"\" " + kFollowFlag;
+  return true;
+}
+
+static bool readAutoStart() {
+  HKEY k = nullptr;
+  if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKey, 0, KEY_READ, &k) != ERROR_SUCCESS) return false;
+  wchar_t buf[1024];
+  DWORD sz = sizeof(buf);
+  LONG r = RegQueryValueExW(k, kRunName, nullptr, nullptr, (LPBYTE)buf, &sz);
+  RegCloseKey(k);
+  if (r != ERROR_SUCCESS) return false;
+  std::wstring want;
+  if (!followWantValue(want)) return false;
+  return _wcsicmp(buf, want.c_str()) == 0;
+}
+
+static bool setAutoStart(bool on) {
+  HKEY k = nullptr;
+  if (RegCreateKeyExW(HKEY_CURRENT_USER, kRunKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr) != ERROR_SUCCESS)
+    return false;
+  LONG r;
+  if (on) {
+    std::wstring v;
+    if (!followWantValue(v)) {
+      RegCloseKey(k);
+      return false;
+    }
+    r = RegSetValueExW(k, kRunName, 0, REG_SZ, (const BYTE*)v.c_str(), (DWORD)((v.size() + 1) * sizeof(wchar_t)));
+  } else {
+    r = RegDeleteValueW(k, kRunName);
+    if (r == ERROR_FILE_NOT_FOUND) r = ERROR_SUCCESS;
+  }
+  RegCloseKey(k);
+  return r == ERROR_SUCCESS;
+}
+
+static bool namedMutexExists(const wchar_t* name) {
+  HANDLE m = OpenMutexW(SYNCHRONIZE, FALSE, name);
+  if (!m) return false;
+  CloseHandle(m);
+  return true;
+}
+
+static bool followDaemonRunning() { return namedMutexExists(kFollowMutex); }
+static bool panelInstanceRunning() { return namedMutexExists(kPanelMutex); }
+
+static bool spawnSelf(const wchar_t* extraArg) {
+  wchar_t exe[MAX_PATH];
+  DWORD n = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+  if (n == 0 || n >= MAX_PATH) return false;
+  std::wstring cmd = L"\"" + std::wstring(exe) + L"\"";
+  if (extraArg && *extraArg) cmd += L" ";
+  if (extraArg) cmd += extraArg;
+  std::vector<wchar_t> buf(cmd.begin(), cmd.end());
+  buf.push_back(0);
+  STARTUPINFOW si{};
+  si.cb = sizeof(si);
+  PROCESS_INFORMATION pi{};
+  if (!CreateProcessW(exe, buf.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) return false;
+  CloseHandle(pi.hThread);
+  CloseHandle(pi.hProcess);
+  return true;
+}
+
+static void startFollowDaemon() {
+  if (followDaemonRunning()) return;
+  if (spawnSelf(kFollowFlag)) logLine(L"follow daemon started");
+}
+
+// Hidden daemon started at login ("<exe>" --follow). Waits for the Orca main window to
+// appear (or reappear) and launches the panel; exits when the Run value is removed.
+static int followMain() {
+  HANDLE m = CreateMutexW(nullptr, FALSE, kFollowMutex);
+  if (m && GetLastError() == ERROR_ALREADY_EXISTS) return 0;
+  logLine(L"follow start");
+  bool present = false;
+  HWND last = nullptr;
+  for (;;) {
+    if (!readAutoStart()) break;
+    HWND ow = findOrcaMainWindow();
+    if (ow) {
+      if (!present || ow != last) {
+        present = true;
+        last = ow;
+        if (!panelInstanceRunning()) {
+          if (spawnSelf(nullptr)) logLine(L"follow launch panel");
+        }
+      }
+    } else {
+      present = false;
+      last = nullptr;
+    }
+    Sleep(700);
+  }
+  logLine(L"follow exit");
+  return 0;
+}
+
+static void toggleAutoStart() {
+  bool nv = !g_autoStart;
+  if (!setAutoStart(nv)) {
+    showToast(L"设置随 Orca 启动失败");
+    return;
+  }
+  g_autoStart = nv;
+  savePageState();
+  if (nv) startFollowDaemon();
+  showToast(g_autoStart ? L"已开启随 Orca 启动" : L"已关闭随 Orca 启动");
+  logLine(g_autoStart ? L"follow on" : L"follow off");
+}
+
+static void handleMenuCmd(int cmd) {
+  switch (cmd) {
+    case 1001: manualRefresh(); break;
+    case 1002: toggleTopmost(); break;
+    case 1003: if (g_hwnd) DestroyWindow(g_hwnd); break;
+    case 1004: toggleSound(); break;
+    case 1005: toggleDnd(); break;
+    case 1006: toggleCollapsed(); break;
+    case 1007: toggleAutoStart(); break;
+    default: break;
+  }
+}
+
+static bool rowSelectable(const UiRow& r) {
+  switch (r.kind) {
+    case UiRow::Need: case UiRow::Archive: case UiRow::Unread:
+    case UiRow::WorkingGroupRow: case UiRow::BotRow: case UiRow::More:
+      return true;
+    default: return false;
+  }
+}
+
+static void ensureRowVisible(const UiRow& r) {
+  if (!g_hwnd) return;
+  RECT rc;
+  GetClientRect(g_hwnd, &rc);
+  Metrics m = calcMetrics(rc.right, rc.bottom);
+  int listH = m.listBottom - m.listTop;
+  if (listH <= 0) return;
+  int ry = r.y - g_scrollY;
+  if (ry < 0) g_scrollY = r.y;
+  else if (ry + r.h > listH) g_scrollY = r.y + r.h - listH;
+  clampScroll();
+}
+
+static void moveSelection(int dir) {
+  std::vector<int> idx;
+  for (int i = 0; i < (int)g_rows.size(); i++) {
+    if (rowSelectable(g_rows[(size_t)i])) idx.push_back(i);
+  }
+  if (idx.empty()) return;
+  int cur = -1;
+  for (int k = 0; k < (int)idx.size(); k++) {
+    if (g_rows[(size_t)idx[(size_t)k]].key == g_selectedKey) {
+      cur = k;
+      break;
+    }
+  }
+  int nk;
+  if (cur < 0) nk = dir > 0 ? 0 : (int)idx.size() - 1;
+  else nk = std::max(0, std::min((int)idx.size() - 1, cur + dir));
+  g_selectedKey = g_rows[(size_t)idx[(size_t)nk]].key;
+  ensureRowVisible(g_rows[(size_t)idx[(size_t)nk]]);
+  if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
+}
+
+static bool selectionIsFirst() {
+  for (const auto& r : g_rows) {
+    if (!rowSelectable(r)) continue;
+    return r.key == g_selectedKey;
+  }
+  return true;
+}
+
+static void openSelectedRow() {
+  if (!g_hwnd || g_rows.empty()) return;
+  RECT rc;
+  GetClientRect(g_hwnd, &rc);
+  Metrics m = calcMetrics(rc.right, rc.bottom);
+  int target = -1;
+  for (int i = 0; i < (int)g_rows.size(); i++) {
+    if (rowSelectable(g_rows[(size_t)i]) && g_rows[(size_t)i].key == g_selectedKey) {
+      target = i;
+      break;
+    }
+  }
+  if (target < 0) {
+    for (int i = 0; i < (int)g_rows.size(); i++) {
+      if (rowSelectable(g_rows[(size_t)i])) {
+        target = i;
+        break;
+      }
+    }
+  }
+  if (target < 0) return;
+  UiRow row = g_rows[(size_t)target];
+  g_selectedKey = row.key;
+  int rowScreenY = m.listTop + row.y - g_scrollY;
+  int x = rc.right / 2;
+  int y = rowScreenY + (row.kind == UiRow::WorkingGroupRow ? S(16) : row.h / 2);
+  handleRowClick(row, x, y, m);
+}
+
+static void manualRefresh() {
+  logLine(L"manual refresh");
+  wakeAll();
+}
+
+static void applySnapshot() {
+  if (!g_hwnd) return;
+  UiState s;
+  {
+    AcquireSRWLockExclusive(&g_stateLock);
+    s.bots = G.bots;
+    s.items = G.itemNeeds;
+    s.agents = G.agentNeeds;
+    s.unread = G.unread;
+    s.workingGroups = G.workingGroups;
+    s.archive = G.archive;
+    s.archiveLoaded = G.archiveLoaded;
+    s.envHealth = G.envHealth;
+    s.chatPreview = G.chatPreview;
+    s.fastOk = G.fastError.empty();
+    s.error = !G.fastError.empty() ? G.fastError : (!G.slowError.empty() ? G.slowError : G.archiveError);
+    s.updatedAt = G.updatedFast > G.updatedSlow ? G.updatedFast : G.updatedSlow;
+    s.loaded = G.updatedFast > 0;
+    ReleaseSRWLockExclusive(&g_stateLock);
+  }
+  // Reconcile optimistic unread hides against fresh data.
+  std::set<std::wstring> freshUnread;
+  for (const auto& u : s.unread) freshUnread.insert(u.key);
+  for (auto it = g_hideUnread.begin(); it != g_hideUnread.end();) {
+    if (!freshUnread.count(it->first)) it = g_hideUnread.erase(it);
+    else ++it;
+  }
+
+  // New needs / new unread detection for notifications (skip first snapshot and reconnects).
+  if (g_ui.loaded && s.loaded && g_ui.fastOk && s.fastOk) {
+    std::set<std::wstring> oldNeeds, oldUnread;
+    for (const auto& it : g_ui.items) oldNeeds.insert(it.key);
+    for (const auto& it : g_ui.agents) oldNeeds.insert(it.key);
+    for (const auto& u : g_ui.unread) oldUnread.insert(u.key);
+    std::vector<std::wstring> newNeeds, newUnread;
+    for (const auto& it : s.items) {
+      if (!oldNeeds.count(it.key)) newNeeds.push_back(!it.title.empty() ? it.title : it.bot);
+    }
+    for (const auto& it : s.agents) {
+      if (!oldNeeds.count(it.key)) newNeeds.push_back(!it.bot.empty() ? it.bot : it.title);
+    }
+    for (const auto& u : s.unread) {
+      if (!oldUnread.count(u.key)) {
+        newUnread.push_back(!u.displayName.empty() ? u.displayName : (!u.bot.empty() ? u.bot : u.env));
+      }
+    }
+    if ((!newNeeds.empty() || !newUnread.empty()) && !g_dnd) {
+      auto part = [](const wchar_t* prefix, const std::vector<std::wstring>& v, const wchar_t* unit) {
+        std::wstring out = std::wstring(prefix) + firstLine(v[0], 18);
+        if (v.size() > 1) out += L" 等 " + std::to_wstring(v.size()) + L" " + unit;
+        return out;
+      };
+      std::wstring msg;
+      if (!newNeeds.empty()) msg += part(L"需要你：", newNeeds, L"项");
+      if (!newUnread.empty()) {
+        if (!msg.empty()) msg += L" · ";
+        msg += part(L"新未读：", newUnread, L"条");
+      }
+      g_notify = msg;
+      g_notifyUntil = GetTickCount64() + 8000;
+      g_notifyTargetPage = !newNeeds.empty() ? PAGE_NEEDS : PAGE_UNREAD;
+      logLine(L"notify " + msg);
+      FLASHWINFO fwi{};
+      fwi.cbSize = sizeof(fwi);
+      fwi.hwnd = g_hwnd;
+      fwi.dwFlags = FLASHW_ALL | FLASHW_TIMERNOFG;
+      FlashWindowEx(&fwi);
+      if (g_soundOn) MessageBeep(MB_ICONASTERISK);
+    }
+  }
+
+  g_ui = std::move(s);
+  RebuildLayout();
+  InvalidateRect(g_hwnd, nullptr, FALSE);
+}
+
+static void resizeWindowForScale() {
+  if (!g_hwnd) return;
+  applyAppBarPos();
+}
+
+static void applyAppearance(const Appearance& a) {
+  g_app = a;
+  g_zoom = std::pow(1.2, a.zoomLevel);
+  if (g_zoom < 0.64) g_zoom = 0.64;
+  if (g_zoom > 2.5) g_zoom = 2.5;
+  g_face = resolveFace(a.fontFamily);
+  buildTheme(a.dark);
+  createFonts();
+  g_themeReady = true;
+  if (g_hwnd) {
+    if (g_bgBrush) DeleteObject(g_bgBrush);
+    g_bgBrush = CreateSolidBrush(g_th.bg);
+    if (g_editBrush) DeleteObject(g_editBrush);
+    g_editBrush = CreateSolidBrush(g_th.inputBg);
+    if (g_searchEdit) {
+      SendMessageW(g_searchEdit, WM_SETFONT, (WPARAM)g_fEdit, TRUE);
+      RedrawWindow(g_searchEdit, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW);
+    }
+    resizeWindowForScale();
+    positionControls();
+    RebuildLayout();
+    InvalidateRect(g_hwnd, nullptr, FALSE);
+  }
+  logLine(L"appearance theme=" + a.theme + L" dark=" + (a.dark ? L"1" : L"0") + L" font=" + g_face +
+          L" zoom=" + std::to_wstring(a.zoomLevel) + L" src=" + a.source);
+}
+
+static void reloadAppearance() {
+  Appearance a;
+  readOrcaAppearance(a);
+  g_appStamp = appearanceStamp();
+  if (g_themeReady && g_app.valid == a.valid && g_app.theme == a.theme && g_app.fontFamily == a.fontFamily &&
+      std::fabs(g_app.zoomLevel - a.zoomLevel) < 0.001 && g_app.dark == a.dark) {
+    return;
+  }
+  applyAppearance(a);
+}
+
+// =====================================================================
+// Edit subclass
+// =====================================================================
+
+static LRESULT CALLBACK EditProc(HWND h, UINT msg, WPARAM wParam, LPARAM lParam) {
+  if (msg == WM_KEYDOWN) {
+    bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+    if (ctrl && wParam >= '1' && wParam <= '5') {
+      switchPage((int)(wParam - '1'));
+      return 0;
+    }
+    if (ctrl && wParam == VK_TAB) {
+      int dir = (GetKeyState(VK_SHIFT) & 0x8000) ? -1 : 1;
+      switchPage((g_page + dir + PAGE_COUNT) % PAGE_COUNT);
+      return 0;
+    }
+    if (wParam == VK_F5) {
+      manualRefresh();
+      return 0;
+    }
+    if (wParam == VK_ESCAPE) {
+      if (!g_query.empty()) {
+        clearSearch();
+        SetFocus(g_hwnd);
+        RebuildLayout();
+        InvalidateRect(g_hwnd, nullptr, FALSE);
+      } else {
+        SetFocus(g_hwnd);
+      }
+      return 0;
+    }
+    if (wParam == VK_DOWN) {
+      moveSelection(1);
+      if (!g_selectedKey.empty()) SetFocus(g_hwnd);
+      return 0;
+    }
+    if (wParam == VK_RETURN) {
+      if (!trim(g_query).empty()) {
+        openSelectedRow();
+        if (g_hwnd && GetFocus() == h) SetFocus(g_hwnd);
+      } else {
+        SetFocus(g_hwnd);
+      }
+      return 0;
+    }
+    if (wParam == 'K' && ctrl) {
+      SendMessageW(h, EM_SETSEL, 0, -1);
+      return 0;
+    }
+  }
+  if (msg == WM_CHAR && (wParam == VK_ESCAPE || wParam == VK_RETURN || wParam == VK_TAB)) return 0;
+  return CallWindowProcW(g_oldEditProc, h, msg, wParam, lParam);
+}
+
+// =====================================================================
+// Window procedure
+// =====================================================================
+
+static void showContextMenu(int sx, int sy) {
+  HMENU menu = CreatePopupMenu();
+  AppendMenuW(menu, MF_STRING, 1001, L"立即刷新\tF5");
+  AppendMenuW(menu, MF_STRING | (g_topmost ? MF_CHECKED : 0), 1002, L"置顶显示");
+  AppendMenuW(menu, MF_STRING | (g_collapsed ? MF_CHECKED : 0), 1006, g_collapsed ? L"展开面板" : L"折叠为迷你条");
+  AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+  AppendMenuW(menu, MF_STRING | (g_soundOn ? MF_CHECKED : 0), 1004, L"提示音");
+  AppendMenuW(menu, MF_STRING | (g_dnd ? MF_CHECKED : 0), 1005, L"免打扰");
+  AppendMenuW(menu, MF_STRING | (g_autoStart ? MF_CHECKED : 0), 1007, L"随 Orca 启动");
+  AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+  AppendMenuW(menu, MF_STRING, 1003, L"退出");
+  SetForegroundWindow(g_hwnd);
+  int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, sx, sy, 0, g_hwnd, nullptr);
+  DestroyMenu(menu);
+  if (cmd != 0) handleMenuCmd(cmd);
+}
+
+static bool rowClickable(UiRow::Kind k) {
+  return k == UiRow::Tiles || k == UiRow::More || k == UiRow::Need || k == UiRow::Archive || k == UiRow::Seg ||
+         k == UiRow::Chips || k == UiRow::Unread || k == UiRow::BotRow || k == UiRow::WorkingGroupRow ||
+         k == UiRow::WorkingAgentRow;
+}
+
+static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+  if (g_msgTaskbarCreated != 0 && msg == g_msgTaskbarCreated) {
+    // Explorer restarted: re-register the AppBar reservation.
+    g_appBarRegistered = false;
+    g_lastAppBarRc = {0, 0, 0, 0};
+    applyAppBarPos();
+    return 0;
+  }
+  switch (msg) {
+    case WM_APP_APPBAR: {
+      if (wParam == ABN_POSCHANGED) applyAppBarPos();
+      return 0;
+    }
+    case WM_APP_DOCKFIX: {
+      placePanelWindow();
+      return 0;
+    }
+    case WM_WINDOWPOSCHANGED: {
+      // If anything (e.g. the shell right after ABM_SETPOS) moves us away from the reserved
+      // strip, snap back. Guarded by g_inPlace so our own placement doesn't loop.
+      if (!g_inPlace && g_appBarRegistered) PostMessageW(hwnd, WM_APP_DOCKFIX, 0, 0);
+      break;
+    }
+    case WM_CREATE: {
+      g_hwnd = hwnd;
+      g_dpi = (int)queryDpiForWindow(hwnd);
+      if (!g_themeReady) reloadAppearance();
+      if (!g_bgBrush) g_bgBrush = CreateSolidBrush(g_th.bg);
+      if (g_editBrush) DeleteObject(g_editBrush);
+      g_editBrush = CreateSolidBrush(g_th.inputBg);
+      createFonts();
+
+      RECT rc;
+      GetClientRect(hwnd, &rc);
+      g_clientW = rc.right;
+      g_clientH = rc.bottom;
+
+      g_placeholderActive = true;
+      g_searchEdit = CreateWindowExW(0, L"EDIT", kPlaceholder,
+                                     WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | ES_LEFT, 0, 0, S(100), S(22),
+                                     hwnd, (HMENU)(INT_PTR)ID_EDIT, GetModuleHandleW(nullptr), nullptr);
+      if (g_searchEdit) {
+        SendMessageW(g_searchEdit, WM_SETFONT, (WPARAM)g_fEdit, TRUE);
+        g_oldEditProc = (WNDPROC)SetWindowLongPtrW(g_searchEdit, GWLP_WNDPROC, (LONG_PTR)EditProc);
+      }
+      positionControls();
+      if (g_collapsed && g_searchEdit) ShowWindow(g_searchEdit, SW_HIDE);
+      RebuildLayout();
+
+      g_orcaHwnd = findOrcaMainWindow();
+      g_orcaSeen = g_orcaHwnd != nullptr;
+      logLine(std::wstring(L"orca window ") + (g_orcaHwnd ? L"found" : L"absent"));
+      SetTimer(hwnd, TIMER_TICK, 1000, nullptr);
+      SetTimer(hwnd, TIMER_ORCAWATCH, 1000, nullptr);
+      SetTimer(hwnd, TIMER_ORCAFIT, 250, nullptr);
+      HANDLE t1 = CreateThread(nullptr, 0, fastPollThread, nullptr, 0, nullptr);
+      if (t1) CloseHandle(t1);
+      HANDLE t2 = CreateThread(nullptr, 0, slowPollThread, nullptr, 0, nullptr);
+      if (t2) CloseHandle(t2);
+      HANDLE t3 = CreateThread(nullptr, 0, archivePollThread, nullptr, 0, nullptr);
+      if (t3) CloseHandle(t3);
+      return 0;
+    }
+    case WM_SIZE: {
+      g_clientW = LOWORD(lParam);
+      g_clientH = HIWORD(lParam);
+      positionControls();
+      RebuildLayout();
+      InvalidateRect(hwnd, nullptr, FALSE);
+      return 0;
+    }
+    case WM_DPICHANGED: {
+      g_dpi = HIWORD(wParam);
+      createFonts();
+      if (g_searchEdit) SendMessageW(g_searchEdit, WM_SETFONT, (WPARAM)g_fEdit, TRUE);
+      g_lastAppBarRc = {0, 0, 0, 0};
+      applyAppBarPos();
+      positionControls();
+      RebuildLayout();
+      InvalidateRect(hwnd, nullptr, FALSE);
+      return 0;
+    }
+    case WM_SETTINGCHANGE: {
+      if (lParam && _wcsicmp((const wchar_t*)lParam, L"ImmersiveColorSet") == 0) reloadAppearance();
+      return 0;
+    }
+    case WM_ACTIVATE: {
+      if (LOWORD(wParam) != WA_INACTIVE) stopFlash();
+      return 0;
+    }
+    case WM_ERASEBKGND:
+      return 1;
+    case WM_PAINT: {
+      PAINTSTRUCT ps;
+      HDC hdc = BeginPaint(hwnd, &ps);
+      RECT rc;
+      GetClientRect(hwnd, &rc);
+      int W = rc.right, H = rc.bottom;
+      if (W > 0 && H > 0) {
+        HDC mem = CreateCompatibleDC(hdc);
+        HBITMAP bmp = CreateCompatibleBitmap(hdc, W, H);
+        HGDIOBJ oldBmp = SelectObject(mem, bmp);
+        paintAll(mem, W, H);
+        BitBlt(hdc, 0, 0, W, H, mem, 0, 0, SRCCOPY);
+        SelectObject(mem, oldBmp);
+        DeleteObject(bmp);
+        DeleteDC(mem);
+      }
+      EndPaint(hwnd, &ps);
+      return 0;
+    }
+    case WM_APP_REFRESH:
+      applySnapshot();
+      return 0;
+    case WM_APP_TOAST: {
+      std::wstring* s = (std::wstring*)lParam;
+      if (s) {
+        showToast(*s);
+        delete s;
+      }
+      return 0;
+    }
+    case WM_APP_OPEN_DONE:
+      scheduleReconcile();
+      return 0;
+    case WM_CTLCOLOREDIT: {
+      HDC dc = (HDC)wParam;
+      SetTextColor(dc, g_placeholderActive ? g_th.dim : g_th.text);
+      SetBkColor(dc, g_th.inputBg);
+      return (LRESULT)g_editBrush;
+    }
+    case WM_COMMAND: {
+      int id = LOWORD(wParam), code = HIWORD(wParam);
+      if (id >= 1001 && id <= 1007) {
+        handleMenuCmd(id);
+        return 0;
+      }
+      if (id == ID_EDIT) {
+        if (code == EN_SETFOCUS) {
+          g_editFocused = true;
+          if (g_placeholderActive) {
+            g_placeholderActive = false;
+            SetWindowTextW(g_searchEdit, L"");
+          }
+          InvalidateRect(hwnd, nullptr, FALSE);
+        } else if (code == EN_KILLFOCUS) {
+          g_editFocused = false;
+          if (GetWindowTextLengthW(g_searchEdit) == 0) {
+            g_placeholderActive = true;
+            SetWindowTextW(g_searchEdit, kPlaceholder);
+            if (!g_query.empty()) {
+              g_query.clear();
+              RebuildLayout();
+            }
+          }
+          InvalidateRect(hwnd, nullptr, FALSE);
+        } else if (code == EN_CHANGE) {
+          if (!g_placeholderActive) {
+            int len = GetWindowTextLengthW(g_searchEdit);
+            std::wstring t;
+            if (len > 0) {
+              t.resize((size_t)len + 1);
+              int n = GetWindowTextW(g_searchEdit, t.data(), len + 1);
+              t.resize((size_t)(n > 0 ? n : 0));
+            }
+            if (t != g_query) {
+              g_query = t;
+              RebuildLayout();
+              InvalidateRect(hwnd, nullptr, FALSE);
+            }
+          }
+        }
+        return 0;
+      }
+      break;
+    }
+    case WM_NCHITTEST: {
+      // Docked to the left screen edge via AppBar: position is managed by the dock, no dragging.
+      return HTCLIENT;
+    }
+    case WM_MOUSEMOVE: {
+      int x = GET_X_LPARAM(lParam), y = GET_Y_LPARAM(lParam);
+      if (g_collapsed) return 0;
+      if (g_dragThumb) {
+        RECT rc;
+        GetClientRect(hwnd, &rc);
+        Metrics m = calcMetrics(rc.right, rc.bottom);
+        ScrollInfo si = scrollInfo(m, rc.bottom);
+        int trackH = si.track.bottom - si.track.top;
+        int thumbH = si.thumb.bottom - si.thumb.top;
+        int scrollable = trackH - thumbH;
+        if (scrollable > 0 && g_maxScroll > 0) {
+          int dy = y - g_dragStartY;
+          int ns = g_dragStartScroll + (int)((long long)dy * g_maxScroll / scrollable);
+          if (ns < 0) ns = 0;
+          if (ns > g_maxScroll) ns = g_maxScroll;
+          if (ns != g_scrollY) {
+            g_scrollY = ns;
+            InvalidateRect(hwnd, nullptr, FALSE);
+          }
+        }
+        return 0;
+      }
+      RECT rc;
+      GetClientRect(hwnd, &rc);
+      Metrics m = calcMetrics(rc.right, rc.bottom);
+      int nb = buttonAt(x, y, rc.right, m.headerH);
+      int nt = (nb == 0) ? tabAt(x, y, m) : -1;
+      std::wstring nk;
+      int ri = (nb == 0 && nt < 0) ? rowAt(x, y) : -1;
+      if (ri >= 0) {
+        const UiRow& r = g_rows[(size_t)ri];
+        if (r.kind == UiRow::Tiles) {
+          int ti = tileAt(x, m);
+          if (ti >= 0) nk = L"tile:" + std::to_wstring(ti);
+        } else if (r.kind == UiRow::WorkingGroupRow) {
+          int rowScreenY = m.listTop + r.y - g_scrollY;
+          int aj = agentIndexAt(r, rowScreenY, y);
+          if (aj >= 0 && r.index >= 0 && r.index < (int)g_workingVisible.size()) {
+            nk = L"wa:" + g_workingVisible[(size_t)r.index].agents[(size_t)aj].key;
+          } else {
+            nk = r.key;
+          }
+        } else if (r.kind == UiRow::Seg) {
+          int si = segAt(x, m);
+          if (si >= 0) nk = L"seg:" + std::to_wstring(si);
+        } else if (r.kind == UiRow::Chips) {
+          int ci = chipAt(x);
+          if (ci >= 0) nk = L"chip:" + std::to_wstring(ci);
+        } else if (r.kind == UiRow::Need || r.kind == UiRow::Archive || r.kind == UiRow::Unread ||
+                   r.kind == UiRow::BotRow || r.kind == UiRow::WorkingAgentRow || r.kind == UiRow::More) {
+          nk = r.key;
+        }
+      }
+      if (nb != g_hoverBtn || nt != g_hoverTab || nk != g_hoverKey) {
+        g_hoverBtn = nb;
+        g_hoverTab = nt;
+        g_hoverKey = nk;
+        InvalidateRect(hwnd, nullptr, FALSE);
+      }
+      if (!g_mouseTracked) {
+        TRACKMOUSEEVENT tme{};
+        tme.cbSize = sizeof(tme);
+        tme.dwFlags = TME_LEAVE;
+        tme.hwndTrack = hwnd;
+        TrackMouseEvent(&tme);
+        g_mouseTracked = true;
+      }
+      return 0;
+    }
+    case WM_MOUSELEAVE: {
+      g_mouseTracked = false;
+      if (!g_hoverKey.empty() || g_hoverBtn != 0 || g_hoverTab != -1) {
+        g_hoverKey.clear();
+        g_hoverBtn = 0;
+        g_hoverTab = -1;
+        InvalidateRect(hwnd, nullptr, FALSE);
+      }
+      return 0;
+    }
+    case WM_LBUTTONDOWN: {
+      SetFocus(hwnd);
+      int x = GET_X_LPARAM(lParam), y = GET_Y_LPARAM(lParam);
+      if (g_collapsed) {
+        RECT crc;
+        GetClientRect(hwnd, &crc);
+        int bi = miniBlockAt(x, y, crc.right);
+        toggleCollapsed();
+        if (bi >= 0) {
+          static const int pages[3] = {PAGE_NEEDS, PAGE_UNREAD, PAGE_WORKING};
+          switchPage(pages[bi]);
+        }
+        return 0;
+      }
+      RECT rc;
+      GetClientRect(hwnd, &rc);
+      Metrics m = calcMetrics(rc.right, rc.bottom);
+      if (!g_notify.empty() && GetTickCount64() < g_notifyUntil && g_notifyRect.right > g_notifyRect.left &&
+          ptIn(g_notifyRect, x, y)) {
+        int target = g_notifyTargetPage;
+        dismissNotify();
+        if (target == PAGE_NEEDS) g_needsSeg = 0;
+        if (target >= 0 && target < PAGE_COUNT) switchPage(target);
+        RebuildLayout();
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+      }
+      int btn = buttonAt(x, y, rc.right, m.headerH);
+      if (btn == 1) {
+        DestroyWindow(hwnd);
+        return 0;
+      }
+      if (btn == 2) {
+        toggleTopmost();
+        return 0;
+      }
+      if (btn == 3) {
+        manualRefresh();
+        return 0;
+      }
+      if (btn == 4) {
+        toggleCollapsed();
+        return 0;
+      }
+      int tab = tabAt(x, y, m);
+      if (tab >= 0) {
+        switchPage(tab);
+        return 0;
+      }
+      ScrollInfo si = scrollInfo(m, rc.bottom);
+      if (si.visible && x >= m.W - S(10) && y >= m.listTop && y < m.listBottom) {
+        if (y >= si.thumb.top && y < si.thumb.bottom) {
+          g_dragThumb = true;
+          SetCapture(hwnd);
+          g_dragStartY = y;
+          g_dragStartScroll = g_scrollY;
+        } else {
+          int dir = (y < si.thumb.top) ? -1 : 1;
+          g_scrollY += dir * (m.listBottom - m.listTop) * 3 / 4;
+          clampScroll();
+          InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+      }
+      int ri = rowAt(x, y);
+      if (ri >= 0) handleRowClick(g_rows[(size_t)ri], x, y, m);
+      return 0;
+    }
+    case WM_LBUTTONUP:
+      if (g_dragThumb) {
+        g_dragThumb = false;
+        ReleaseCapture();
+      }
+      return 0;
+    case WM_MOUSEWHEEL: {
+      if (g_collapsed) return 0;
+      int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+      int step = S(56);
+      g_scrollY -= (delta / WHEEL_DELTA) * step;
+      clampScroll();
+      InvalidateRect(hwnd, nullptr, FALSE);
+      return 0;
+    }
+    case WM_SETCURSOR: {
+      if (LOWORD(lParam) == HTCLIENT) {
+        if (g_collapsed) {
+          SetCursor(LoadCursorW(nullptr, IDC_HAND));
+          return TRUE;
+        }
+        POINT pt;
+        GetCursorPos(&pt);
+        ScreenToClient(hwnd, &pt);
+        if (!g_notify.empty() && GetTickCount64() < g_notifyUntil && g_notifyRect.right > g_notifyRect.left &&
+            ptIn(g_notifyRect, pt.x, pt.y)) {
+          SetCursor(LoadCursorW(nullptr, IDC_HAND));
+          return TRUE;
+        }
+        RECT rc;
+        GetClientRect(hwnd, &rc);
+        Metrics m = calcMetrics(rc.right, rc.bottom);
+        bool hand = buttonAt(pt.x, pt.y, rc.right, m.headerH) != 0;
+        if (!hand) hand = tabAt(pt.x, pt.y, m) >= 0;
+        if (!hand) {
+          ScrollInfo si = scrollInfo(m, rc.bottom);
+          if (si.visible && pt.x >= m.W - S(10) && pt.y >= m.listTop && pt.y < m.listBottom) hand = true;
+        }
+        if (!hand) {
+          int ri = rowAt(pt.x, pt.y);
+          if (ri >= 0) {
+            UiRow::Kind k = g_rows[(size_t)ri].kind;
+            hand = rowClickable(k);
+            if (k == UiRow::Tiles) hand = tileAt(pt.x, m) >= 0;
+          }
+        }
+        if (hand) {
+          SetCursor(LoadCursorW(nullptr, IDC_HAND));
+          return TRUE;
+        }
+      }
+      break;
+    }
+    case WM_RBUTTONUP: {
+      POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+      ClientToScreen(hwnd, &pt);
+      showContextMenu(pt.x, pt.y);
+      return 0;
+    }
+    case WM_CONTEXTMENU: {
+      int sx = GET_X_LPARAM(lParam), sy = GET_Y_LPARAM(lParam);
+      if (sx == -1 && sy == -1) {
+        POINT pt;
+        GetCursorPos(&pt);
+        sx = pt.x;
+        sy = pt.y;
+      }
+      showContextMenu(sx, sy);
+      return 0;
+    }
+    case WM_KEYDOWN: {
+      bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+      if (g_collapsed && (wParam == VK_RETURN || wParam == VK_SPACE)) {
+        toggleCollapsed();
+        return 0;
+      }
+      if (wParam == VK_F5) {
+        manualRefresh();
+        return 0;
+      }
+      if (ctrl && wParam >= '1' && wParam <= '5') {
+        switchPage((int)(wParam - '1'));
+        return 0;
+      }
+      if (ctrl && wParam == VK_TAB) {
+        int dir = (GetKeyState(VK_SHIFT) & 0x8000) ? -1 : 1;
+        switchPage((g_page + dir + PAGE_COUNT) % PAGE_COUNT);
+        return 0;
+      }
+      if (wParam == 'K' && ctrl) {
+        if (g_searchEdit) SetFocus(g_searchEdit);
+        return 0;
+      }
+      if (wParam == VK_ESCAPE) {
+        if (!g_query.empty()) {
+          clearSearch();
+          RebuildLayout();
+          InvalidateRect(hwnd, nullptr, FALSE);
+        } else if (!g_selectedKey.empty()) {
+          g_selectedKey.clear();
+          InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+      }
+      if (!g_collapsed) {
+        if (wParam == VK_DOWN) {
+          moveSelection(1);
+          return 0;
+        }
+        if (wParam == VK_UP) {
+          if (selectionIsFirst() && !g_query.empty() && g_searchEdit) {
+            SetFocus(g_searchEdit);
+            SendMessageW(g_searchEdit, EM_SETSEL, 0, -1);
+          } else {
+            moveSelection(-1);
+          }
+          return 0;
+        }
+        if (wParam == VK_RETURN) {
+          openSelectedRow();
+          return 0;
+        }
+      }
+      if (wParam == VK_NEXT) {
+        g_scrollY += listPageStep();
+        clampScroll();
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+      }
+      if (wParam == VK_PRIOR) {
+        g_scrollY -= listPageStep();
+        clampScroll();
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+      }
+      if (wParam == VK_HOME) {
+        g_scrollY = 0;
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+      }
+      if (wParam == VK_END) {
+        g_scrollY = g_maxScroll;
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+      }
+      break;
+    }
+    case WM_TIMER: {
+      if (wParam == TIMER_RECONCILE) {
+        KillTimer(hwnd, TIMER_RECONCILE);
+        wakeAll();
+        return 0;
+      }
+      if (wParam == TIMER_TICK) {
+        bool need = false;
+        if (!g_toast.empty() && GetTickCount64() >= g_toastUntil) {
+          g_toast.clear();
+          need = true;
+        }
+        if (!g_notify.empty() && GetTickCount64() >= g_notifyUntil) {
+          g_notify.clear();
+          g_notifyTargetPage = -1;
+          g_notifyRect = {0, 0, 0, 0};
+          need = true;
+        }
+        // restore optimistic hidden rows once their window expires
+        ULONGLONG now = GetTickCount64();
+        bool expired = false;
+        for (auto it = g_hideUnread.begin(); it != g_hideUnread.end();) {
+          if (now >= it->second) {
+            it = g_hideUnread.erase(it);
+            expired = true;
+          } else {
+            ++it;
+          }
+        }
+        if (expired) {
+          RebuildLayout();
+          need = true;
+        }
+        g_tickCount++;
+        if (g_tickCount % 2 == 0) {
+          uint64_t st = appearanceStamp();
+          if (st != g_appStamp) reloadAppearance();
+        }
+        if (g_tickCount % 20 == 0) need = true;
+        if (need) InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+      }
+      if (wParam == TIMER_ORCAFIT) {
+        fitMaximizedOrca();
+        return 0;
+      }
+      if (wParam == TIMER_ORCAWATCH) {
+        HWND ow = findOrcaMainWindow();
+        if (ow) {
+          if (!g_orcaSeen) logLine(L"orca window found");
+          g_orcaHwnd = ow;
+          g_orcaSeen = true;
+        } else if (g_orcaSeen) {
+          logLine(L"orca window gone, exiting");
+          DestroyWindow(hwnd);
+        }
+        return 0;
+      }
+      break;
+    }
+    case WM_DESTROY: {
+      KillTimer(hwnd, TIMER_TICK);
+      KillTimer(hwnd, TIMER_RECONCILE);
+      KillTimer(hwnd, TIMER_ORCAWATCH);
+      removeAppBar();
+      g_hwnd = nullptr;
+      AcquireSRWLockExclusive(&g_wakeLock);
+      g_stop = true;
+      ReleaseSRWLockExclusive(&g_wakeLock);
+      WakeAllConditionVariable(&g_wakeCv);
+      PostQuitMessage(0);
+      return 0;
+    }
+  }
+  return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+// =====================================================================
+// Entry point
+// =====================================================================
+
+static const wchar_t* kClassName = L"OrcaFocusPanelWnd";
+static const wchar_t* kWindowTitle = L"Orca 指挥台";
+
+static void enableDpiAwareness() {
+  HMODULE u32 = GetModuleHandleW(L"user32.dll");
+  typedef BOOL(WINAPI * SetCtxFn)(HANDLE);
+  auto setCtx = u32 ? (SetCtxFn)GetProcAddress(u32, "SetProcessDpiAwarenessContext") : nullptr;
+  if (setCtx) {
+    // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+    if (setCtx((HANDLE)-4)) return;
+  }
+  SetProcessDPIAware();
+}
+
+static int systemDpi() {
+  HDC dc = GetDC(nullptr);
+  int d = dc ? GetDeviceCaps(dc, LOGPIXELSX) : 96;
+  if (dc) ReleaseDC(nullptr, dc);
+  return d ? d : 96;
+}
+
+int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int) {
+  enableDpiAwareness();
+  if (lpCmdLine && containsCI(lpCmdLine, L"--follow")) return followMain();
+
+  HANDLE mutex = CreateMutexW(nullptr, FALSE, kPanelMutex);
+  if (mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+    HWND existing = FindWindowW(kClassName, nullptr);
+    if (existing) {
+      ShowWindow(existing, SW_SHOW);
+      SetWindowPos(existing, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+    }
+    return 0;
+  }
+
+  logLine(L"启动");
+  g_dpi = systemDpi();
+  loadPageState();
+  bool regFollow = readAutoStart();
+  if (!g_followStateLoaded) {
+    // First run of the follow feature: enable 随 Orca 启动 by default.
+    if (setAutoStart(true)) regFollow = true;
+    logLine(L"follow init on");
+  }
+  g_autoStart = regFollow;
+  savePageState();
+  if (g_autoStart) startFollowDaemon();
+  g_msgTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+  reloadAppearance();
+
+  HICON hIconBig = (HICON)LoadImageW(hInst, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXICON),
+                                     GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR);
+  HICON hIconSmall = (HICON)LoadImageW(hInst, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON),
+                                       GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR);
+
+  WNDCLASSEXW wc{};
+  wc.cbSize = sizeof(wc);
+  wc.lpfnWndProc = WndProc;
+  wc.hInstance = hInst;
+  wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+  wc.hbrBackground = nullptr;
+  wc.lpszClassName = kClassName;
+  wc.hIcon = hIconBig;
+  wc.hIconSm = hIconSmall;
+  if (!RegisterClassExW(&wc)) return 1;
+
+  int width = S(g_collapsed ? 48 : 320);
+  RECT wa{};
+  SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+  int height = wa.bottom - wa.top;
+
+  HWND hwnd = CreateWindowExW(0, kClassName, kWindowTitle, WS_POPUP | WS_CLIPCHILDREN, wa.left, wa.top, width, height, nullptr,
+                              nullptr, hInst, nullptr);
+  if (!hwnd) return 1;
+  if (hIconBig) SendMessageW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)hIconBig);
+  if (hIconSmall) SendMessageW(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)hIconSmall);
+
+  SetWindowPos(hwnd, HWND_TOPMOST, wa.left, wa.top, width, height, SWP_SHOWWINDOW | SWP_NOACTIVATE);
+  applyAppBarPos();
+  UpdateWindow(hwnd);
+
+  MSG msg;
+  while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    TranslateMessage(&msg);
+    DispatchMessageW(&msg);
+  }
+
+  AcquireSRWLockExclusive(&g_wakeLock);
+  g_stop = true;
+  ReleaseSRWLockExclusive(&g_wakeLock);
+  WakeAllConditionVariable(&g_wakeCv);
+  logLine(L"退出");
+  return (int)msg.wParam;
+}
