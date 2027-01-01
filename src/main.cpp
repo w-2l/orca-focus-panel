@@ -2419,6 +2419,39 @@ static HWND findOrcaMainWindow() {
   return s.best;
 }
 
+// The CLI jump commands (`orca bot chats open ... --focus`, `orca worktree activate`) only switch
+// the active tab inside Orca; when the Orca window is minimized (its close button minimizes to the
+// taskbar) they leave it minimized. Bring the main window back to the foreground after a jump.
+static bool wakeOrcaWindow() {
+  HWND ow = g_orcaHwnd;
+  if (!ow || !IsWindow(ow)) ow = findOrcaMainWindow();
+  if (!ow) return false;
+  bool restored = false;
+  if (IsIconic(ow)) {
+    ShowWindow(ow, SW_RESTORE);
+    restored = true;
+  } else if (!IsWindowVisible(ow)) {
+    ShowWindow(ow, SW_SHOW);
+    restored = true;
+  }
+  SetForegroundWindow(ow);
+  if (GetForegroundWindow() != ow) {
+    // Foreground lock: attach to the current foreground thread's input queue, then retry.
+    HWND fg = GetForegroundWindow();
+    DWORD fgTid = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
+    DWORD cur = GetCurrentThreadId();
+    bool attached = fgTid && fgTid != cur && AttachThreadInput(cur, fgTid, TRUE);
+    BringWindowToTop(ow);
+    SetForegroundWindow(ow);
+    if (attached) AttachThreadInput(cur, fgTid, FALSE);
+  }
+  bool fgOk = GetForegroundWindow() == ow;
+  if (restored || !fgOk) {
+    logLine(std::wstring(L"wake orca restore=") + (restored ? L"1" : L"0") + L" fg=" + (fgOk ? L"1" : L"0"));
+  }
+  return true;
+}
+
 // Orca is a frameless Electron (Chromium) window: when maximized, Chromium forces it to cover
 // the whole monitor and ignores both the AppBar work area and SetWindowPos. So a maximize is
 // turned into a normal window that fills the work area left beside the panel; we keep tracking
@@ -2753,6 +2786,7 @@ static DWORD WINAPI openJobThread(LPVOID p) {
       logLine(L"open " + job->label + L" link=" + s.url + L" ok=" + (ok ? L"1" : L"0") +
               L" ms=" + std::to_wstring(dt));
       if (ok) {
+        wakeOrcaWindow();
         done = true;
         break;
       }
@@ -2768,6 +2802,7 @@ static DWORD WINAPI openJobThread(LPVOID p) {
       logLine(L"open " + job->label + L" cli=" + joinArgs(s.args) + L" ok=" + (ok ? L"1" : L"0") +
               L" ms=" + std::to_wstring(dt) + (ok ? L"" : L" err=" + firstLine(err, 80)));
       if (ok) {
+        wakeOrcaWindow();
         done = true;
         break;
       }

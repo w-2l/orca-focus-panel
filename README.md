@@ -70,6 +70,9 @@
   - git 工作区：`orca worktree activate --worktree id:<worktreeId> [--environment <env>] --json`。
   - 其余（远程 Bot / folder 工作区 / 缺会话 ID）回退 `orca://bot/<botId>` 深链；上一级失败自动尝试下一级。
   - 需要我条目：普通条目走 `orca://bot/<id>?botItem=<n>`；agent 类按上面规则精确跳转。
+  - 跳转成功后（无论是 CLI 步骤还是深链）都会把 Orca 主窗口从最小化（Orca 的关闭按钮是最小化到任务栏）
+    或隐藏状态恢复并切到前台（`wakeOrcaWindow`，必要时附加到当前前台线程的输入队列再
+    `SetForegroundWindow`）——CLI 的 `--focus` 只切换 Orca 内的活动标签页，不会自己还原最小化的窗口。
   - 点击瞬间乐观更新（未读条目立刻移除、条目高亮），约 1.1 秒后静默刷新纠偏；全部失败时弹轻提示。
 - 搜索框（`Ctrl+K` 聚焦；占位符「搜索全部页面」，空时显示当前页，输入后全局分组搜索）。
 - 头部：极简图标 + 标题 + 折叠 / 刷新 / 置顶 / 关闭按钮；
@@ -116,7 +119,7 @@ node tools\make-icon.js
   提示音 `sound on/off`、随 Orca 启动 `follow on/off` / `follow init on`、守护 `follow start/exit` /
   `follow launch panel` / `follow daemon started`、Orca 窗口 `orca window found/gone`、
   停靠 `dock rc=l,t,r,b`、伪最大化 `fit orca rc=...` / `refit orca rc=... try=N` / `untrack orca` /
-  `restore orca maximize`、提醒 `notify ...`、每次跳转的命令 / 结果 / 耗时）。
+  `restore orca maximize`、唤醒 Orca 窗口 `wake orca restore=1 fg=1`、提醒 `notify ...`、每次跳转的命令 / 结果 / 耗时）。
 - 界面状态：`%LOCALAPPDATA%\OrcaFocusPanel\state.json`（`{"page":N,"collapsed":0|1,"dnd":0|1,"sound":0|1,"follow":0|1}`）。
 
 ## 设计
