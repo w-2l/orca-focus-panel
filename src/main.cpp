@@ -100,6 +100,7 @@ struct PsAgent {
   long long stateStartedAt = 0;
   std::wstring taskTitle, prompt, lastAssistantMessage, paneKey;
   std::wstring orcaSessionId, agentType, conversationName, displayName;
+  std::wstring outcome;  // mainAgent.outcome for finished agents: success | cancellation | failure
 };
 
 struct PsRow {
@@ -117,6 +118,7 @@ struct WorkingAgent {
   std::wstring agentType;
   std::wstring sessionId;
   std::wstring state;
+  std::wstring outcome;  // archive rows only: success | cancellation | failure
   long long startedAt = 0;
   long long updatedAt = 0;
 };
@@ -146,6 +148,7 @@ struct SharedState {
   std::vector<NeedItem> agentNeeds;
   std::vector<UnreadRow> unread;
   std::vector<WorkingGroup> workingGroups;
+  std::vector<WorkingGroup> terminalGroups;  // workspaces with non-working terminal agents (归档 source, unfiltered by age)
   std::map<std::wstring, std::wstring> chatPreview;  // env|bot -> preview
   std::vector<ArchiveItem> archive;
   bool archiveLoaded = false;
@@ -299,6 +302,7 @@ static bool parseWorktreesJson(const std::wstring& out, const std::wstring& env,
         a.agentType = ja.getStr(L"agentType");
         a.conversationName = ja.getStr(L"conversationName");
         a.displayName = ja.getStr(L"displayName");
+        if (const JValue* ma = ja.get(L"mainAgent")) a.outcome = ma->getStr(L"outcome");
         w.agents.push_back(std::move(a));
       }
     }
@@ -538,6 +542,7 @@ static DWORD WINAPI fastPollThread(LPVOID) {
     std::vector<NeedItem> agentNeeds;
     std::vector<UnreadRow> unread;
     std::vector<WorkingGroup> workingGroups;
+    std::vector<WorkingGroup> terminalGroups;
     for (int ei = 0; ei < n; ei++) {
       if (!envOk[(size_t)ei]) continue;
       const std::wstring env = (ei == 0) ? L"local" : envs[(size_t)(ei - 1)];
@@ -645,6 +650,42 @@ static DWORD WINAPI fastPollThread(LPVOID) {
           grp.agents.push_back(std::move(wa));
         }
         if (!grp.agents.empty()) workingGroups.push_back(std::move(grp));
+
+        // Stopped (terminal-state) agents for the 归档 section on the 工作中 page: everything that is
+        // not working and not waiting on the user (blocked/waiting stay in 需要我). Age filtering by
+        // archiveDays happens on the UI side so changing the range does not need a new poll.
+        WorkingGroup stopped;
+        stopped.env = env;
+        stopped.worktreeId = w.worktreeId;
+        stopped.workspaceKind = w.workspaceKind;
+        stopped.displayName = workspaceTitle;
+        stopped.repo = w.repo;
+        stopped.branch = w.branch;
+        stopped.bot = botName;
+        stopped.botId = botId;
+        stopped.addressLine = w.addressLine;
+        stopped.botHome = w.botHome;
+        for (size_t j = 0; j < w.agents.size(); j++) {
+          const auto& a = w.agents[j];
+          if (a.state == L"working" || a.state == L"blocked" || a.state == L"waiting") continue;
+          WorkingAgent wa;
+          wa.key = env + L"|" + (w.worktreeId.empty() ? workspaceTitle : w.worktreeId) + L"#agent#" + std::to_wstring(j);
+          wa.title = firstLine(a.taskTitle, 80);
+          if (wa.title.empty()) wa.title = firstLine(a.prompt, 80);
+          if (wa.title.empty()) wa.title = firstLine(a.conversationName, 80);
+          if (wa.title.empty()) wa.title = firstLine(a.displayName, 80);
+          if (wa.title.empty()) wa.title = firstLine(a.lastAssistantMessage, 80);
+          if (wa.title.empty()) wa.title = L"已结束";
+          wa.agentType = a.agentType;
+          wa.sessionId = a.orcaSessionId.empty() ? bestSession : a.orcaSessionId;
+          wa.state = a.state;
+          wa.outcome = a.outcome;
+          wa.startedAt = a.stateStartedAt ? a.stateStartedAt : a.updatedAt;
+          wa.updatedAt = a.updatedAt ? a.updatedAt : a.stateStartedAt;
+          if (wa.updatedAt > stopped.lastActivityAt) stopped.lastActivityAt = wa.updatedAt;
+          stopped.agents.push_back(std::move(wa));
+        }
+        if (!stopped.agents.empty()) terminalGroups.push_back(std::move(stopped));
       }
     }
 
@@ -664,6 +705,11 @@ static DWORD WINAPI fastPollThread(LPVOID) {
       for (const auto& ag : b.agents) tb = std::max(tb, ag.updatedAt);
       return ta > tb;
     });
+    std::stable_sort(terminalGroups.begin(), terminalGroups.end(), [](const WorkingGroup& a, const WorkingGroup& b) {
+      bool al = a.env == L"local", bl = b.env == L"local";
+      if (al != bl) return al;
+      return a.lastActivityAt > b.lastActivityAt;
+    });
 
     std::wstring fastError;
     for (int i = 0; i < n; i++) {
@@ -682,6 +728,7 @@ static DWORD WINAPI fastPollThread(LPVOID) {
       G.agentNeeds = std::move(agentNeeds);
       G.unread = std::move(unread);
       G.workingGroups = std::move(workingGroups);
+      G.terminalGroups = std::move(terminalGroups);
       G.envHealth = std::move(health);
       G.fastError = fastError;
       G.updatedFast = nowMs();
@@ -880,6 +927,7 @@ struct UiState {
   std::vector<NeedItem> agents;
   std::vector<UnreadRow> unread;
   std::vector<WorkingGroup> workingGroups;
+  std::vector<WorkingGroup> terminalGroups;  // 归档 groups: non-working terminal agents, unfiltered by age
   std::vector<ArchiveItem> archive;
   bool archiveLoaded = false;
   std::vector<std::pair<std::wstring, bool>> envHealth;
@@ -891,7 +939,7 @@ struct UiState {
 static UiState g_ui;
 
 struct UiRow {
-  enum Kind { Tiles, Updated, Sec, More, Need, Archive, Seg, Chips, Unread, WorkingGroupRow, WorkingAgentRow, BotRow, Quiet, QuietCard, EmptyState, Skeleton, KindCount } kind = EmptyState;
+  enum Kind { Tiles, Updated, Sec, More, Need, Archive, Seg, Chips, Unread, WorkingGroupRow, WorkingAgentRow, ArchiveGroupRow, ArcHeader, BotRow, Quiet, QuietCard, EmptyState, Skeleton, KindCount } kind = EmptyState;
   std::wstring key;
   int index = -1;
   int sub = 0;
@@ -905,6 +953,8 @@ static std::vector<ArchiveItem> g_archiveVisible;
 static std::vector<UnreadRow> g_unreadVisible;
 static std::vector<Bot> g_botsVisible;
 static std::vector<WorkingGroup> g_workingVisible;
+static std::vector<WorkingGroup> g_arcGroupsVisible;  // 归档 groups (age- and query-filtered)
+static int g_archiveDays = 7;                         // 归档 range: not-working agents active within N days
 static int g_countNeeds = 0, g_countUnread = 0, g_countWorking = 0, g_countBots = 0, g_countArchive = 0;
 static int g_todayDone = 0;
 static int g_contentH = 0, g_maxScroll = 0, g_scrollY = 0;
@@ -942,6 +992,7 @@ static std::wstring g_notify;
 static ULONGLONG g_notifyUntil = 0;
 static int g_notifyTargetPage = -1;
 static RECT g_notifyRect{0, 0, 0, 0};
+static RECT g_arcPillRect{0, 0, 0, 0};
 static int g_tickCount = 0;
 
 static HWND g_searchEdit = nullptr;
@@ -1523,6 +1574,35 @@ static void RebuildLayout() {
     }
     if (ok) working.push_back(g);
   }
+  // 归档：不在工作中（已结束/空闲）且最后活动在近 g_archiveDays 天内的会话
+  std::vector<WorkingGroup> stoppedVisible;
+  {
+    long long nowVal = nowMs();
+    long long maxAge = (long long)g_archiveDays * 86400000LL;
+    for (const auto& g : g_ui.terminalGroups) {
+      WorkingGroup c = g;
+      c.agents.clear();
+      c.lastActivityAt = 0;
+      for (const auto& a : g.agents) {
+        if (a.updatedAt <= 0) continue;
+        long long age = nowVal - a.updatedAt;
+        if (age > maxAge) continue;
+        c.agents.push_back(a);
+        if (a.updatedAt > c.lastActivityAt) c.lastActivityAt = a.updatedAt;
+      }
+      if (c.agents.empty()) continue;
+      bool ok = matches({&c.displayName, &c.repo, &c.branch, &c.bot, &c.env});
+      if (!ok) {
+        for (const auto& a : c.agents) {
+          if (matches({&a.title, &a.agentType})) {
+            ok = true;
+            break;
+          }
+        }
+      }
+      if (ok) stoppedVisible.push_back(std::move(c));
+    }
+  }
   std::vector<ArchiveItem> archive;
   if (hasQuery) {
     for (const auto& a : g_ui.archive) {
@@ -1539,6 +1619,7 @@ static void RebuildLayout() {
   g_unreadVisible = std::move(unread);
   g_botsVisible = std::move(bots);
   g_workingVisible = std::move(working);
+  g_arcGroupsVisible = std::move(stoppedVisible);
   g_archiveVisible = std::move(archive);
   g_rows.clear();
 
@@ -1593,6 +1674,16 @@ static void RebuildLayout() {
       for (int i = 0; i < (int)g_workingVisible.size(); i++) {
         const WorkingGroup& g = g_workingVisible[(size_t)i];
         push(UiRow::WorkingGroupRow, L"wg:" + g.env + L"|" + g.worktreeId, i, 0, workingCardH(g) + S(8));
+      }
+      any = true;
+    }
+    if (!g_arcGroupsVisible.empty()) {
+      int stoppedAgents = 0;
+      for (const auto& g : g_arcGroupsVisible) stoppedAgents += (int)g.agents.size();
+      push(UiRow::ArcHeader, L"arc:search-hdr", 0, stoppedAgents, S(34));
+      for (int i = 0; i < (int)g_arcGroupsVisible.size(); i++) {
+        const WorkingGroup& g = g_arcGroupsVisible[(size_t)i];
+        push(UiRow::ArchiveGroupRow, L"ag:" + g.env + L"|" + g.worktreeId, i, 0, workingCardH(g) + S(8));
       }
       any = true;
     }
@@ -1679,7 +1770,19 @@ static void RebuildLayout() {
       const WorkingGroup& g = g_workingVisible[(size_t)i];
       push(UiRow::WorkingGroupRow, L"wg:" + g.env + L"|" + g.worktreeId, i, 0, workingCardH(g) + S(8));
     }
-    if (g_workingVisible.empty()) push(UiRow::EmptyState, L"empty:3", -1, 3, S(180));
+    if (g_workingVisible.empty()) {
+      if (g_arcGroupsVisible.empty()) push(UiRow::EmptyState, L"empty:3", -1, 3, S(180));
+      else push(UiRow::Quiet, L"q:3", -1, 3, S(30));
+    }
+    if (!g_arcGroupsVisible.empty()) {
+      int stoppedAgents = 0;
+      for (const auto& g : g_arcGroupsVisible) stoppedAgents += (int)g.agents.size();
+      push(UiRow::ArcHeader, L"arc:hdr", 0, stoppedAgents, S(34));
+      for (int i = 0; i < (int)g_arcGroupsVisible.size(); i++) {
+        const WorkingGroup& g = g_arcGroupsVisible[(size_t)i];
+        push(UiRow::ArchiveGroupRow, L"ag:" + g.env + L"|" + g.worktreeId, i, 0, workingCardH(g) + S(8));
+      }
+    }
   } else if (g_page == PAGE_BOTS) {
     for (int i = 0; i < (int)g_botsVisible.size(); i++) {
       push(UiRow::BotRow, L"bot:" + g_botsVisible[(size_t)i].env + L"|" + g_botsVisible[(size_t)i].id, i, 0, S(34));
@@ -1803,9 +1906,7 @@ static void paintTiles(HDC dc, int y, const Metrics& m) {
   }
 }
 
-static void paintWorkingGroup(HDC dc, const UiRow& r, int y, const Metrics& m) {
-  if (r.index < 0 || r.index >= (int)g_workingVisible.size()) return;
-  const WorkingGroup& g = g_workingVisible[(size_t)r.index];
+static void paintGroupCard(HDC dc, const UiRow& r, int y, const Metrics& m, const WorkingGroup& g, bool stopped) {
   int W = m.W;
   int cardH = workingCardH(g);
   RECT card{m.pad, y, W - m.pad, y + cardH};
@@ -1831,13 +1932,19 @@ static void paintWorkingGroup(HDC dc, const UiRow& r, int y, const Metrics& m) {
   RECT rt{card.left + S(12), card.top + S(8), br.left - S(6), card.top + S(28)};
   drawText(dc, g.displayName, rt, g_fItemTitle, g_th.text, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
 
-  // elapsed since earliest working agent started
-  long long started = 0;
-  for (const auto& a : g.agents) {
-    if (a.startedAt > 0 && (started == 0 || a.startedAt < started)) started = a.startedAt;
+  std::wstring rightTop;
+  if (stopped) {
+    std::wstring ago = formatAgo(g.lastActivityAt);
+    if (!ago.empty()) rightTop = L"最后活动 " + ago;
+  } else {
+    // elapsed since earliest working agent started
+    long long started = 0;
+    for (const auto& a : g.agents) {
+      if (a.startedAt > 0 && (started == 0 || a.startedAt < started)) started = a.startedAt;
+    }
+    if (started > 0) rightTop = L"已工作 " + formatElapsed(started);
   }
-  std::wstring elapsed = started > 0 ? (L"已工作 " + formatElapsed(started)) : L"";
-  int ew = elapsed.empty() ? 0 : textW(dc, elapsed, g_fMeta);
+  int ew = rightTop.empty() ? 0 : textW(dc, rightTop, g_fMeta);
 
   std::wstring meta;
   auto appendMeta = [&](const std::wstring& part) {
@@ -1850,9 +1957,9 @@ static void paintWorkingGroup(HDC dc, const UiRow& r, int y, const Metrics& m) {
   appendMeta(g.bot);
   RECT rm{card.left + S(12), card.top + S(28), card.right - S(12) - (ew > 0 ? ew + S(8) : 0), card.top + S(46)};
   drawText(dc, meta, rm, g_fMeta, g_th.dim, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
-  if (!elapsed.empty()) {
+  if (!rightTop.empty()) {
     RECT re{card.right - S(12) - ew - S(2), card.top + S(28), card.right - S(12), card.top + S(46)};
-    drawText(dc, elapsed, re, g_fMeta, g_th.dim, DT_SINGLELINE | DT_VCENTER | DT_RIGHT);
+    drawText(dc, rightTop, re, g_fMeta, g_th.dim, DT_SINGLELINE | DT_VCENTER | DT_RIGHT);
   }
 
   int n = (int)g.agents.size();
@@ -1865,25 +1972,61 @@ static void paintWorkingGroup(HDC dc, const UiRow& r, int y, const Metrics& m) {
       const WorkingAgent& a = g.agents[(size_t)j];
       int ry = divY + 1 + j * arH;
       RECT rr{card.left + S(4), ry, card.right - S(4), ry + arH};
-      std::wstring ak = L"wa:" + a.key;
+      std::wstring ak = (stopped ? L"aa:" : L"wa:") + a.key;
       bool hoverA = ak == g_hoverKey;
       bool selA = ak == g_selectedKey;
       if (hoverA || selA) drawRoundRect(dc, rr, S(7), selA ? g_th.cardSel : g_th.cardHover, 0, false);
-      drawDot(dc, rr.left + S(12), ry + arH / 2, S(4), g_th.green);
+      drawDot(dc, rr.left + S(12), ry + arH / 2, S(4), stopped ? g_th.dim : g_th.green);
 
       std::wstring right = a.agentType;
-      std::wstring el = formatElapsed(a.startedAt);
-      if (!el.empty()) {
-        if (!right.empty()) right += L" · ";
-        right += el;
+      const wchar_t* markGlyph = nullptr;
+      COLORREF markColor = g_th.dim;
+      if (stopped) {
+        std::wstring ago = formatAgo(a.updatedAt);
+        if (!ago.empty()) {
+          if (!right.empty()) right += L" · ";
+          right += ago + L"结束";
+        }
+        if (a.outcome == L"success") {
+          markGlyph = L"\uE73E";
+          markColor = g_th.green;
+        } else if (a.outcome == L"failure") {
+          markGlyph = L"\uE7BA";
+          markColor = g_th.red;
+        } else if (a.outcome == L"cancellation") {
+          markGlyph = L"\uE711";
+          markColor = g_th.dim;
+        }
+      } else {
+        std::wstring el = formatElapsed(a.startedAt);
+        if (!el.empty()) {
+          if (!right.empty()) right += L" · ";
+          right += el;
+        }
       }
-      int aw = std::min(textW(dc, right, g_fMeta), S(116));
-      RECT ro{rr.right - S(10) - aw, ry, rr.right - S(10), ry + arH};
+      int markW = markGlyph ? S(19) : 0;
+      int aw = std::min(textW(dc, right, g_fMeta), stopped ? S(142) : S(116));
+      int rightEdge = rr.right - S(10) - markW;
+      RECT ro{rightEdge - aw, ry, rightEdge, ry + arH};
       drawText(dc, right, ro, g_fMeta, g_th.dim, DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_END_ELLIPSIS);
+      if (markGlyph) {
+        RECT mr{rightEdge + S(2), ry, rightEdge + markW - S(1), ry + arH};
+        drawGlyphFont(dc, g_fIcons, markGlyph, mr, markColor);
+      }
       RECT ra{rr.left + S(24), ry, ro.left - S(8), ry + arH};
       drawText(dc, a.title, ra, g_fItemSub, g_th.text, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
     }
   }
+}
+
+static void paintWorkingGroup(HDC dc, const UiRow& r, int y, const Metrics& m) {
+  if (r.index < 0 || r.index >= (int)g_workingVisible.size()) return;
+  paintGroupCard(dc, r, y, m, g_workingVisible[(size_t)r.index], false);
+}
+
+static void paintArchiveGroup(HDC dc, const UiRow& r, int y, const Metrics& m) {
+  if (r.index < 0 || r.index >= (int)g_arcGroupsVisible.size()) return;
+  paintGroupCard(dc, r, y, m, g_arcGroupsVisible[(size_t)r.index], true);
 }
 
 static void paintRow(HDC dc, const UiRow& r, int y, const Metrics& m) {
@@ -2064,6 +2207,28 @@ static void paintRow(HDC dc, const UiRow& r, int y, const Metrics& m) {
     case UiRow::WorkingAgentRow:
       // painted inside the group pass; nothing standalone
       break;
+    case UiRow::ArchiveGroupRow:
+      paintArchiveGroup(dc, r, y, m);
+      break;
+    case UiRow::ArcHeader: {
+      std::wstring label = (r.key == L"arc:hdr" ? L"归档 · " : L"已结束 · ") + std::to_wstring(r.sub);
+      RECT tr{m.pad + S(2), y + S(6), W - m.pad - S(96), y + S(30)};
+      drawText(dc, label, tr, g_fSection, g_th.section, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
+      // range pill: "近 N 天 ▾"
+      std::wstring txt = L"近 " + std::to_wstring(g_archiveDays) + L" 天";
+      int tw = textW(dc, txt, g_fMeta);
+      int pw = S(10) + tw + S(3) + S(14) + S(8);
+      int ph = S(22);
+      RECT pill{W - m.pad - pw, y + (r.h - ph) / 2, W - m.pad, y + (r.h - ph) / 2 + ph};
+      bool hv = g_hoverKey == L"arcrange";
+      drawRoundRect(dc, pill, ph / 2, hv ? g_th.cardHover : g_th.card, hv ? g_th.borderHover : g_th.border, true);
+      RECT ptx{pill.left + S(10), pill.top, pill.left + S(10) + tw, pill.bottom};
+      drawText(dc, txt, ptx, g_fMeta, hv ? g_th.text : g_th.muted, DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+      RECT pgx{pill.right - S(8) - S(14), pill.top, pill.right - S(8), pill.bottom};
+      drawGlyph(dc, L"\uE70D", pgx, hv ? g_th.text : g_th.muted);
+      g_arcPillRect = pill;
+      break;
+    }
     case UiRow::BotRow: {
       if (r.index < 0 || r.index >= (int)g_botsVisible.size()) break;
       const Bot& b = g_botsVisible[(size_t)r.index];
@@ -2208,9 +2373,11 @@ static void paintAll(HDC dc, int W, int H) {
   fillColor(dc, rb, g_th.border);
   if (g_collapsed) {
     g_notifyRect = {0, 0, 0, 0};
+    g_arcPillRect = {0, 0, 0, 0};
     paintCollapsed(dc, W, H);
     return;
   }
+  g_arcPillRect = {0, 0, 0, 0};
 
   // ----- header -----
   {
@@ -2630,7 +2797,8 @@ static void savePageState() {
                   ",\"collapsed\":" + (g_collapsed ? "1" : "0") +
                   ",\"dnd\":" + (g_dnd ? "1" : "0") +
                   ",\"sound\":" + (g_soundOn ? "1" : "0") +
-                  ",\"follow\":" + (g_autoStart ? "1" : "0") + "}\n";
+                  ",\"follow\":" + (g_autoStart ? "1" : "0") +
+                  ",\"archiveDays\":" + std::to_string(g_archiveDays) + "}\n";
   std::wstring path = logDir() + L"\\state.json";
   HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL,
                          nullptr);
@@ -2660,6 +2828,12 @@ static void loadPageState() {
       if (j.get(L"follow")) {
         g_autoStart = j.getNum(L"follow", 0) != 0;
         g_followStateLoaded = true;
+      }
+      if (j.get(L"archiveDays")) {
+        int d = (int)j.getNum(L"archiveDays", 7);
+        if (d < 1) d = 1;
+        if (d > 365) d = 365;
+        g_archiveDays = d;
       }
     }
   }
@@ -2822,10 +2996,10 @@ static void scheduleReconcile() {
   if (g_hwnd) SetTimer(g_hwnd, TIMER_RECONCILE, 1100, nullptr);
 }
 
-// Returns the tab index within a working-group card under screen y, or -1.
-static int agentIndexAt(const UiRow& row, int rowScreenY, int y) {
-  if (row.index < 0 || row.index >= (int)g_workingVisible.size()) return -1;
-  const WorkingGroup& g = g_workingVisible[(size_t)row.index];
+// Returns the tab index within a group card under screen y, or -1.
+static int groupAgentIndexAt(const UiRow& row, const std::vector<WorkingGroup>& groups, int rowScreenY, int y) {
+  if (row.index < 0 || row.index >= (int)groups.size()) return -1;
+  const WorkingGroup& g = groups[(size_t)row.index];
   int rel = y - rowScreenY;
   if (rel >= workingCardH(g)) return -1;
   rel -= groupHeaderH() + 1;
@@ -2833,6 +3007,9 @@ static int agentIndexAt(const UiRow& row, int rowScreenY, int y) {
   int j = rel / agentRowH();
   if (j < 0 || j >= (int)g.agents.size()) return -1;
   return j;
+}
+static int agentIndexAt(const UiRow& row, int rowScreenY, int y) {
+  return groupAgentIndexAt(row, g_workingVisible, rowScreenY, y);
 }
 
 static bool startOpenJob(const std::wstring& label, std::vector<OpenStep> steps) {
@@ -2881,6 +3058,24 @@ static void handleRowClick(const UiRow& r, int x, int y, const Metrics& m) {
       t.workspaceKind = g.workspaceKind;
       t.preferWorkspace = false;
       jumpTo(L"wa:" + a.key, L"agent " + firstLine(a.title, 24), t);
+      return;
+    }
+  }
+  if (r.kind == UiRow::ArchiveGroupRow) {
+    int rowScreenY = m.listTop + r.y - g_scrollY;
+    int aj = groupAgentIndexAt(r, g_arcGroupsVisible, rowScreenY, y);
+    if (aj >= 0) {
+      const WorkingGroup& g = g_arcGroupsVisible[(size_t)r.index];
+      const WorkingAgent& a = g.agents[(size_t)aj];
+      JumpTarget t;
+      t.env = g.env;
+      t.bot = g.bot;
+      t.botId = g.botId.empty() ? findBotId(g.env, g.bot) : g.botId;
+      t.sessionId = a.sessionId;
+      t.worktreeId = g.worktreeId;
+      t.workspaceKind = g.workspaceKind;
+      t.preferWorkspace = false;
+      jumpTo(L"aa:" + a.key, L"agent " + firstLine(a.title, 24), t);
       return;
     }
   }
@@ -3023,6 +3218,20 @@ static void handleRowClick(const UiRow& r, int x, int y, const Metrics& m) {
       t.workspaceKind = g.workspaceKind;
       t.preferWorkspace = false;
       jumpTo(L"wa:" + a.key, L"agent " + firstLine(a.title, 24), t);
+      break;
+    }
+    case UiRow::ArchiveGroupRow: {
+      if (r.index < 0 || r.index >= (int)g_arcGroupsVisible.size()) return;
+      const WorkingGroup& g = g_arcGroupsVisible[(size_t)r.index];
+      JumpTarget t;
+      t.env = g.env;
+      t.bot = g.bot;
+      t.botId = g.botId.empty() ? findBotId(g.env, g.bot) : g.botId;
+      t.worktreeId = g.worktreeId;
+      t.workspaceKind = g.workspaceKind;
+      if (!g.agents.empty()) t.sessionId = g.agents.front().sessionId;
+      t.preferWorkspace = true;
+      jumpTo(r.key, L"workspace " + g.displayName, t);
       break;
     }
     default:
@@ -3220,7 +3429,39 @@ static void toggleAutoStart() {
   logLine(g_autoStart ? L"follow on" : L"follow off");
 }
 
+static const int kArchivePresets[4] = {3, 7, 14, 30};
+static const int kArchiveCmdBase = 1020;
+
+static void setArchiveDays(int d) {
+  if (d < 1) d = 1;
+  if (d > 365) d = 365;
+  if (d == g_archiveDays) return;
+  g_archiveDays = d;
+  savePageState();
+  RebuildLayout();
+  if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
+  showToast(L"归档范围：近 " + std::to_wstring(d) + L" 天");
+  logLine(L"archive days " + std::to_wstring(d));
+}
+
+static void showArchiveRangeMenu(int sx, int sy) {
+  HMENU menu = CreatePopupMenu();
+  for (int i = 0; i < 4; i++) {
+    std::wstring label = L"近 " + std::to_wstring(kArchivePresets[i]) + L" 天";
+    UINT flags = MF_STRING | (g_archiveDays == kArchivePresets[i] ? MF_CHECKED : 0);
+    AppendMenuW(menu, flags, (UINT)(kArchiveCmdBase + i), label.c_str());
+  }
+  SetForegroundWindow(g_hwnd);
+  int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, sx, sy, 0, g_hwnd, nullptr);
+  DestroyMenu(menu);
+  if (cmd >= kArchiveCmdBase && cmd < kArchiveCmdBase + 4) setArchiveDays(kArchivePresets[cmd - kArchiveCmdBase]);
+}
+
 static void handleMenuCmd(int cmd) {
+  if (cmd >= kArchiveCmdBase && cmd < kArchiveCmdBase + 4) {
+    setArchiveDays(kArchivePresets[cmd - kArchiveCmdBase]);
+    return;
+  }
   switch (cmd) {
     case 1001: manualRefresh(); break;
     case 1002: toggleTopmost(); break;
@@ -3236,7 +3477,7 @@ static void handleMenuCmd(int cmd) {
 static bool rowSelectable(const UiRow& r) {
   switch (r.kind) {
     case UiRow::Need: case UiRow::Archive: case UiRow::Unread:
-    case UiRow::WorkingGroupRow: case UiRow::BotRow: case UiRow::More:
+    case UiRow::WorkingGroupRow: case UiRow::ArchiveGroupRow: case UiRow::BotRow: case UiRow::More:
       return true;
     default: return false;
   }
@@ -3309,7 +3550,7 @@ static void openSelectedRow() {
   g_selectedKey = row.key;
   int rowScreenY = m.listTop + row.y - g_scrollY;
   int x = rc.right / 2;
-  int y = rowScreenY + (row.kind == UiRow::WorkingGroupRow ? S(16) : row.h / 2);
+  int y = rowScreenY + ((row.kind == UiRow::WorkingGroupRow || row.kind == UiRow::ArchiveGroupRow) ? S(16) : row.h / 2);
   handleRowClick(row, x, y, m);
 }
 
@@ -3328,6 +3569,7 @@ static void applySnapshot() {
     s.agents = G.agentNeeds;
     s.unread = G.unread;
     s.workingGroups = G.workingGroups;
+    s.terminalGroups = G.terminalGroups;
     s.archive = G.archive;
     s.archiveLoaded = G.archiveLoaded;
     s.envHealth = G.envHealth;
@@ -3515,7 +3757,7 @@ static void showContextMenu(int sx, int sy) {
 static bool rowClickable(UiRow::Kind k) {
   return k == UiRow::Tiles || k == UiRow::More || k == UiRow::Need || k == UiRow::Archive || k == UiRow::Seg ||
          k == UiRow::Chips || k == UiRow::Unread || k == UiRow::BotRow || k == UiRow::WorkingGroupRow ||
-         k == UiRow::WorkingAgentRow;
+         k == UiRow::WorkingAgentRow || k == UiRow::ArchiveGroupRow;
 }
 
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -3655,6 +3897,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         handleMenuCmd(id);
         return 0;
       }
+      if (id >= kArchiveCmdBase && id < kArchiveCmdBase + 4) {
+        handleMenuCmd(id);
+        return 0;
+      }
       if (id == ID_EDIT) {
         if (code == EN_SETFOCUS) {
           g_editFocused = true;
@@ -3741,6 +3987,16 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
           } else {
             nk = r.key;
           }
+        } else if (r.kind == UiRow::ArchiveGroupRow) {
+          int rowScreenY = m.listTop + r.y - g_scrollY;
+          int aj = groupAgentIndexAt(r, g_arcGroupsVisible, rowScreenY, y);
+          if (aj >= 0 && r.index >= 0 && r.index < (int)g_arcGroupsVisible.size()) {
+            nk = L"aa:" + g_arcGroupsVisible[(size_t)r.index].agents[(size_t)aj].key;
+          } else {
+            nk = r.key;
+          }
+        } else if (r.kind == UiRow::ArcHeader) {
+          if (ptIn(g_arcPillRect, x, y)) nk = L"arcrange";
         } else if (r.kind == UiRow::Seg) {
           int si = segAt(x, m);
           if (si >= 0) nk = L"seg:" + std::to_wstring(si);
@@ -3822,6 +4078,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         toggleCollapsed();
         return 0;
       }
+      if (g_arcPillRect.right > g_arcPillRect.left && ptIn(g_arcPillRect, x, y)) {
+        POINT pt{g_arcPillRect.right, g_arcPillRect.bottom + S(2)};
+        ClientToScreen(hwnd, &pt);
+        showArchiveRangeMenu(pt.x, pt.y);
+        return 0;
+      }
       int tab = tabAt(x, y, m);
       if (tab >= 0) {
         switchPage(tab);
@@ -3880,6 +4142,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         Metrics m = calcMetrics(rc.right, rc.bottom);
         bool hand = buttonAt(pt.x, pt.y, rc.right, m.headerH) != 0;
         if (!hand) hand = tabAt(pt.x, pt.y, m) >= 0;
+        if (!hand && g_arcPillRect.right > g_arcPillRect.left && ptIn(g_arcPillRect, pt.x, pt.y)) hand = true;
         if (!hand) {
           ScrollInfo si = scrollInfo(m, rc.bottom);
           if (si.visible && pt.x >= m.W - S(10) && pt.y >= m.listTop && pt.y < m.listBottom) hand = true;

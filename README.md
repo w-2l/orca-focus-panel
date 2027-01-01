@@ -40,9 +40,21 @@
       卡片显示状态徽标（已完成绿、已取消灰、需要我琥珀、进行中蓝、等待中紫、计划中灰）、标题、
       关闭说明（`closeNote`，没有则显示问题摘要）、`Bot · 环境 · #编号`、时间；点击跳 `orca://bot/<id>?botItem=<n>`。
   - **未读**：有未读的工作区 / Bot 会话，带最新消息摘要。
-  - **工作中**：按工作区分组的卡片：标题 + 环境标签（本机 / ldcsh…）、repo · branch · Bot、
+  - **工作中**：上方按工作区分组的卡片：标题 + 环境标签（本机 / ldcsh…）、repo · branch · Bot、
     已工作时长，分隔线下逐行列出正在工作的 agent（标题、类型、耗时）。
     点 agent 行跳到对应标签页；点卡片头跳到该工作区（git 工作区优先激活工作区）。
+    - **归档分栏**：工作中卡片下方是 `归档 · N` 分栏，收录**不在工作中**（agent 状态不是 `working`，
+      也不是 `blocked` / `waiting`）且**最后活动时间**（agent 的 `updatedAt`）在近 N 天内的 agent 会话，
+      数据来自快轮询的 `orca worktree ps`（`agents`）；只收有 agent 会话的工作区，纯终端工作区不进归档。
+      按工作区分组（同一工作区可同时出现在工作中与归档中；`blocked` / `waiting` 的 agent 按 agent 级别排除），组内按最近活动倒序；本机在前，其余按最近活动倒序。
+      卡片样式同工作中，但头部右侧显示 `最后活动 N前`，行圆点为灰色、右侧为
+      `类型 · N前结束`，末尾带结果标记（来自 `mainAgent.outcome`：绿色 ✓ success、灰色 ✕ cancellation、
+      红色 ⚠ failure）。点 agent 行跳转对应会话（同样会唤醒最小化的 Orca），点卡片头跳工作区。
+    - **归档范围**：分栏标题右侧胶囊 `近 N 天 ▾`，点击弹出菜单可选 `3 / 7 / 14 / 30 天`（默认 7），
+      切换立即生效并保存到 `state.json` 的 `archiveDays`（也可手工改成 1–365 之间的任意整数，重启生效）。
+      归档分栏为空时不显示；工作中为空但归档非空时显示「现在没有正在工作的 Agent」+ 归档分栏。
+      归档只显示在「工作中」页（以及全局搜索的「已结束」分组），不计入顶部标签 `工作中 N`、
+      迷你栏绿色齿轮、总览页磁贴与预览的数量。
   - **Bots**：全部 Bot（本机在前，其余按最近活动排序），状态点 + 名称 + 状态或时间。
 - **状态栏**：窗口底部常驻 22px 细条（所有页面可见，折叠时隐藏）：左侧 `更新于 HH:MM:SS` +
   各环境健康点（本机 / ldcsh…，绿 = 该环境轮询正常，红 = 失败）；右侧 `今日完成 N`
@@ -59,10 +71,10 @@
   点击某个计数块会展开面板并直接切到对应页面（需要我 / 未读 / 工作中），点击 logo、静音图标、
   展开箭头等其它区域则展开并停留在上次的页面；`Enter` / `空格` 展开到上次页面。
   折叠时仍闪烁提醒、搜索框与状态栏隐藏；折叠状态记忆在 `state.json`。
-- **全局搜索**：搜索框输入关键词后，列表变为跨页分组结果（需要我 / 留档 / 未读 / 工作中 / Bots，
+- **全局搜索**：搜索框输入关键词后，列表变为跨页分组结果（需要我 / 留档 / 未读 / 工作中 / 已结束（归档）/ Bots，
   每组带数量，可滚动）；匹配标题、问题摘要、关闭说明、Bot、环境、编号。空搜索显示当前页；
   `Esc` 清空回原页；搜索激活时点顶部标签页或 `Ctrl+1..5` 会清空搜索并切到该页。
-- **键盘导航**：`↑/↓` 在可点击行（需要我 / 留档卡片、未读、工作中分组、Bot、查看全部）之间移动选中高亮并滚动可见；
+- **键盘导航**：`↑/↓` 在可点击行（需要我 / 留档卡片、未读、工作中分组、归档分组、Bot、查看全部）之间移动选中高亮并滚动可见；
   `Enter` 打开选中行（没有选中时打开第一项）；在搜索框按 `↓` 跳到第一条结果并聚焦主窗口；
   搜索结果第一项按 `↑` 回到搜索框并全选；`Esc` 先清空搜索，再取消选中。
 - **按类型精确跳转**（后台线程执行，不阻塞界面；日志记录耗时与结果）：
@@ -80,7 +92,7 @@
 - 图标：圆角深色方块 + 三条带圆点横线（`src/app.ico`，由 `tools/make-icon.js` 生成，
   内嵌 16–256px 多种尺寸；窗口图标与界面左上角 logo 同款，logo 随明暗主题反色）。
 - 数据来自官方 `orca` CLI（后台线程，剥离 `ORCA_*` 环境变量，隐藏控制台）：
-  - 快轮询（每 3 秒）：`orca bot list` + 各环境 `orca worktree ps`，并聚合工作中卡片。
+  - 快轮询（每 3 秒）：`orca bot list` + 各环境 `orca worktree ps`，并聚合工作中卡片与终态 agent（归档分栏数据）。
   - 慢轮询（每 9 秒）：逐 Bot `orca bot item list --status needs-you`；仅对未读 Bot 额外取 `orca bot chats` 作为摘要。
   - 留档轮询（每 60 秒）：逐 Bot `orca bot item list --all --limit 100`，合并后按关闭 / 更新时间倒序保留前 200 条。
 - 关闭窗口即退出面板（无托盘）；「随 Orca 启动」开启时会有一个隐藏的 `--follow` 守护进程随登录运行，
@@ -115,12 +127,12 @@ node tools\make-icon.js
   `↑/↓` 选择行、`Enter` 打开选中行（搜索框内 `↓` 进第一条结果、`↑` 从第一条结果回搜索框）、
   `Esc` 清空搜索 / 取消选中、`PageUp/PageDown/Home/End` 滚动。
 - 日志：`%LOCALAPPDATA%\OrcaFocusPanel\panel.log`（启动、外观读取 `appearance ... src=file/db/default`、
-  切页 `page N`、分段 / 筛选切换 `needs seg N`、折叠 `collapse` / `expand`、免打扰 `dnd on/off`、
+  切页 `page N`、分段 / 筛选切换 `needs seg N`、归档范围切换 `archive days N`、折叠 `collapse` / `expand`、免打扰 `dnd on/off`、
   提示音 `sound on/off`、随 Orca 启动 `follow on/off` / `follow init on`、守护 `follow start/exit` /
   `follow launch panel` / `follow daemon started`、Orca 窗口 `orca window found/gone`、
   停靠 `dock rc=l,t,r,b`、伪最大化 `fit orca rc=...` / `refit orca rc=... try=N` / `untrack orca` /
   `restore orca maximize`、唤醒 Orca 窗口 `wake orca restore=1 fg=1`、提醒 `notify ...`、每次跳转的命令 / 结果 / 耗时）。
-- 界面状态：`%LOCALAPPDATA%\OrcaFocusPanel\state.json`（`{"page":N,"collapsed":0|1,"dnd":0|1,"sound":0|1,"follow":0|1}`）。
+- 界面状态：`%LOCALAPPDATA%\OrcaFocusPanel\state.json`（`{"page":N,"collapsed":0|1,"dnd":0|1,"sound":0|1,"follow":0|1,"archiveDays":7}`）。
 
 ## 设计
 
