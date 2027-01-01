@@ -3368,10 +3368,9 @@ static void handleRowClick(const UiRow& r, int x, int y, const Metrics& m) {
         showToast(L10(L"缺少 Bot 信息，无法打开", L"Missing Bot info, cannot open"));
         return;
       }
-      // Optimistic: remove from unread immediately, reconcile with the server shortly after.
-      g_hideUnread[u.key] = GetTickCount64() + 6000;
-      g_selectedKey.clear();
-      RebuildLayout();
+      // Keep the card in place (highlighted) until the next poll confirms it was read, so the list
+      // does not disappear/reflow right under the pointer after a click.
+      g_selectedKey = r.key;
       InvalidateRect(g_hwnd, nullptr, FALSE);
       startOpenJob(L"unread " + u.displayName, std::move(steps));
       break;
