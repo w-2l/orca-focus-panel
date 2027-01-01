@@ -26,7 +26,7 @@ if errorlevel 1 (
   -finput-charset=UTF-8 -fexec-charset=UTF-8 ^
   -municode -mwindows -static -static-libgcc -static-libstdc++ ^
   src\main.cpp src\orca.cpp src\appearance.cpp src\app.res -o bin\OrcaFocusPanel.exe ^
-  -lshell32 -luser32 -lgdi32 -ladvapi32 -lole32 -luuid
+  -lshell32 -luser32 -lgdi32 -ladvapi32 -lgdiplus -lole32 -luuid
 if errorlevel 1 (
   echo BUILD FAILED
   exit /b 1

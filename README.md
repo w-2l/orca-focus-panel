@@ -40,21 +40,28 @@
       卡片显示状态徽标（已完成绿、已取消灰、需要我琥珀、进行中蓝、等待中紫、计划中灰）、标题、
       关闭说明（`closeNote`，没有则显示问题摘要）、`Bot · 环境 · #编号`、时间；点击跳 `orca://bot/<id>?botItem=<n>`。
   - **未读**：有未读的工作区 / Bot 会话，带最新消息摘要。
-  - **工作中**：上方按工作区分组的卡片：标题 + 环境标签（本机 / ldcsh…）、repo · branch · Bot、
-    已工作时长，分隔线下逐行列出正在工作的 agent（标题、类型、耗时）。
-    点 agent 行跳到对应标签页；点卡片头跳到该工作区（git 工作区优先激活工作区）。
-    - **归档分栏**：工作中卡片下方是 `归档 · N` 分栏，收录**不在工作中**（agent 状态不是 `working`，
-      也不是 `blocked` / `waiting`）且**最后活动时间**（agent 的 `updatedAt`）在近 N 天内的 agent 会话，
-      数据来自快轮询的 `orca worktree ps`（`agents`）；只收有 agent 会话的工作区，纯终端工作区不进归档。
-      按工作区分组（同一工作区可同时出现在工作中与归档中；`blocked` / `waiting` 的 agent 按 agent 级别排除），组内按最近活动倒序；本机在前，其余按最近活动倒序。
-      卡片样式同工作中，但头部右侧显示 `最后活动 N前`，行圆点为灰色、右侧为
-      `类型 · N前结束`，末尾带结果标记（来自 `mainAgent.outcome`：绿色 ✓ success、灰色 ✕ cancellation、
-      红色 ⚠ failure）。点 agent 行跳转对应会话（同样会唤醒最小化的 Orca），点卡片头跳工作区。
-    - **归档范围**：分栏标题右侧胶囊 `近 N 天 ▾`，点击弹出菜单可选 `3 / 7 / 14 / 30 天`（默认 7），
-      切换立即生效并保存到 `state.json` 的 `archiveDays`（也可手工改成 1–365 之间的任意整数，重启生效）。
-      归档分栏为空时不显示；工作中为空但归档非空时显示「现在没有正在工作的 Agent」+ 归档分栏。
-      归档只显示在「工作中」页（以及全局搜索的「已结束」分组），不计入顶部标签 `工作中 N`、
-      迷你栏绿色齿轮、总览页磁贴与预览的数量。
+  - **工作中**：顶部胶囊二段切换 `工作中 N｜已完成 M`（进入页面默认「工作中」，不持久化）。
+    - 每张卡片 = 一个 tab（一个 agent 会话），不再按工作区分组；本机在前，其余按最近活动倒序。
+    - 卡片排版：左侧窄栏放状态标记（工作中 = 绿色圆点，右侧时间 `现在`，超过 1 分钟显示 `N前`；
+      已结束 = 绿色 ✓ success、红色 ⚠ failure、灰色 ✕ cancellation），右侧内容列与标题对齐：
+      第一行粗体 tab 标题（`conversationName`，空则依次回退 `taskTitle` / `prompt` / `displayName`），
+      正文最多两行自动换行加省略号，底部是 Agent 图标 + Bot 名（没有 Bot 时显示工作区名）。
+    - 正文：优先取 `orca worktree ps` 的 `lastAssistantMessage`；工作中为 null 时对缺少正文的 tab
+      并行调用 `orca agent read <sessionId> --limit 100 --json` 取最新 assistant 消息（4 秒缓存，
+      列表刷新时补齐）；仍为空则回退最后一条用户消息 `prompt`（工作中再回退为 `正在回复…`，已结束为 `（暂无回复）`）。
+      正文会清理换行 / 多余空白 / 反引号 / `**`。
+    - `已完成`：**不在工作中**（agent 状态不是 `working` / `blocked` / `waiting`）且最后活动时间
+      （`updatedAt`）在近 N 天内的 tab；胶囊右侧带范围胶囊 `近 N 天 ▾`，点击弹出菜单可选 `3 / 7 / 14 / 30 天`
+      （默认 7），切换立即生效并保存到 `state.json` 的 `archiveDays`（也可手工改成 1–365 之间的任意整数，重启生效）。
+      日期范围只影响「已完成」，`工作中` 不受影响。
+      两个胶囊为空时分别显示空状态（「现在没有正在工作的 Agent」/「还没有已完成的会话」/
+      「近 N 天内没有已完成的会话」）。已完成不计入顶部标签 `工作中 N`、迷你栏绿色齿轮与总览磁贴数量。
+    - 点击任意卡片按 tab 跳转（本机 Bot 会话 `orca bot chats open <sessionId> --bot <name> --focus`，
+      否则回退工作区激活 / `orca://bot/<id>` 深链，同样会唤醒最小化的 Orca）。
+    - Agent 图标来自 Orca 仓库（`stablyai/orca`）：`src/shared/agent-icons/*.png` 彩色图标与
+      `agent-icon-glyphs.tsx` / `provider-icons.tsx` 内的内联 SVG（`tools/make-agent-icons.js` 用无头 Chrome
+      渲染成 64px 透明 PNG，单色图标运行时按主题文字色着色），内嵌进 exe（`src/agent-icons/` + `src/app.rc`）；
+      未知类型回退为字母徽标。
   - **Bots**：全部 Bot（本机在前，其余按最近活动排序），状态点 + 名称 + 状态或时间。
 - **状态栏**：窗口底部常驻 22px 细条（所有页面可见，折叠时隐藏）：左侧 `更新于 HH:MM:SS` +
   各环境健康点（本机 / ldcsh…，绿 = 该环境轮询正常，红 = 失败）；右侧 `今日完成 N`
@@ -71,10 +78,10 @@
   点击某个计数块会展开面板并直接切到对应页面（需要我 / 未读 / 工作中），点击 logo、静音图标、
   展开箭头等其它区域则展开并停留在上次的页面；`Enter` / `空格` 展开到上次页面。
   折叠时仍闪烁提醒、搜索框与状态栏隐藏；折叠状态记忆在 `state.json`。
-- **全局搜索**：搜索框输入关键词后，列表变为跨页分组结果（需要我 / 留档 / 未读 / 工作中 / 已结束（归档）/ Bots，
-  每组带数量，可滚动）；匹配标题、问题摘要、关闭说明、Bot、环境、编号。空搜索显示当前页；
+- **全局搜索**：搜索框输入关键词后，列表变为跨页分组结果（需要我 / 留档 / 未读 / 工作中 / 已完成（tab 卡片）/ Bots，
+  每组带数量，可滚动）；匹配标题、正文、Bot、环境、工作区、Agent 类型。空搜索显示当前页；
   `Esc` 清空回原页；搜索激活时点顶部标签页或 `Ctrl+1..5` 会清空搜索并切到该页。
-- **键盘导航**：`↑/↓` 在可点击行（需要我 / 留档卡片、未读、工作中分组、归档分组、Bot、查看全部）之间移动选中高亮并滚动可见；
+- **键盘导航**：`↑/↓` 在可点击行（需要我 / 留档卡片、未读、工作中 / 已完成 tab 卡片、Bot、查看全部）之间移动选中高亮并滚动可见；
   `Enter` 打开选中行（没有选中时打开第一项）；在搜索框按 `↓` 跳到第一条结果并聚焦主窗口；
   搜索结果第一项按 `↑` 回到搜索框并全选；`Esc` 先清空搜索，再取消选中。
 - **按类型精确跳转**（后台线程执行，不阻塞界面；日志记录耗时与结果）：
@@ -92,9 +99,13 @@
 - 图标：圆角深色方块 + 三条带圆点横线（`src/app.ico`，由 `tools/make-icon.js` 生成，
   内嵌 16–256px 多种尺寸；窗口图标与界面左上角 logo 同款，logo 随明暗主题反色）。
 - 数据来自官方 `orca` CLI（后台线程，剥离 `ORCA_*` 环境变量，隐藏控制台）：
-  - 快轮询（每 3 秒）：`orca bot list` + 各环境 `orca worktree ps`，并聚合工作中卡片与终态 agent（归档分栏数据）。
+  - 快轮询（每 3 秒）：`orca bot list` + 各环境 `orca worktree ps`，聚合工作中 / 已完成 tab 卡片
+    （缺少正文的工作中 tab 额外并行 `orca agent read`）。
   - 慢轮询（每 9 秒）：逐 Bot `orca bot item list --status needs-you`；仅对未读 Bot 额外取 `orca bot chats` 作为摘要。
   - 留档轮询（每 60 秒）：逐 Bot `orca bot item list --all --limit 100`，合并后按关闭 / 更新时间倒序保留前 200 条。
+  - 读取失败的容错：慢轮询 / 留档轮询失败自动重试一次；`No bot named ...`（Bot 已删除的过期条目）只记日志
+    不报错；暂停的 Bot 不计入失败。仍失败时只记 `slow fail <bot>: ...` / `archive fail <bot>: ...` 到日志，
+    红色「部分待办读取失败 / 部分留档读取失败」提示条只在 总览 / 需要我 / Bots 页显示，不再出现在 工作中 / 未读 页。
 - 关闭窗口即退出面板（无托盘）；「随 Orca 启动」开启时会有一个隐藏的 `--follow` 守护进程随登录运行，
   在 Orca 下次出现时重新拉起面板。
 
@@ -109,15 +120,18 @@ build.cmd
 产物：`bin\OrcaFocusPanel.exe`（静态链接，无运行时 DLL 依赖）。
 
 编译参数：`-std=c++17 -O2 -municode -mwindows -static -static-libgcc -static-libstdc++`，
-资源脚本 `src\app.rc` 用 `windres -O coff` 编译后链接；只链接系统库 `shell32 user32 gdi32 advapi32 ole32 uuid`。
+资源脚本 `src\app.rc` 用 `windres -O coff` 编译后链接；只链接系统库 `shell32 user32 gdi32 advapi32 ole32 uuid gdiplus`。
 
 图标重新生成（仅在修改图标设计后需要，Node.js 无额外依赖）：
 
 ```bat
 node tools\make-icon.js
+node tools\make-agent-icons.js
 ```
 
-同时会在 `design\icon-256.png` 输出预览图。
+`make-agent-icons.js` 用本机 Chrome 无头模式把 Orca 的内联 SVG 图标渲染成 `src/agent-icons/glyph-*.png`
+（彩色图标 PNG 直接取自 Orca 仓库 `src/shared/agent-icons/`）；新增 / 删除图标后同步更新 `src/app.rc`
+与 `agentIconResId`（`src/main.cpp`）。同时会在 `design\icon-256.png` 输出预览图。
 
 ## 运行
 
@@ -127,7 +141,8 @@ node tools\make-icon.js
   `↑/↓` 选择行、`Enter` 打开选中行（搜索框内 `↓` 进第一条结果、`↑` 从第一条结果回搜索框）、
   `Esc` 清空搜索 / 取消选中、`PageUp/PageDown/Home/End` 滚动。
 - 日志：`%LOCALAPPDATA%\OrcaFocusPanel\panel.log`（启动、外观读取 `appearance ... src=file/db/default`、
-  切页 `page N`、分段 / 筛选切换 `needs seg N`、归档范围切换 `archive days N`、折叠 `collapse` / `expand`、免打扰 `dnd on/off`、
+  切页 `page N`、分段 / 筛选切换 `needs seg N`、工作中胶囊切换 `work seg N`、已完成范围切换 `archive days N` / 提示 `已完成范围：近 N 天`、
+  轮询失败 `slow fail <bot>: ...` / `archive fail <bot>: ...`、过期 Bot `slow skip stale bot <bot>: ...`、折叠 `collapse` / `expand`、免打扰 `dnd on/off`、
   提示音 `sound on/off`、随 Orca 启动 `follow on/off` / `follow init on`、守护 `follow start/exit` /
   `follow launch panel` / `follow daemon started`、Orca 窗口 `orca window found/gone`、
   停靠 `dock rc=l,t,r,b`、伪最大化 `fit orca rc=...` / `refit orca rc=... try=N` / `untrack orca` /
@@ -152,8 +167,10 @@ Operate 模式与 craft-floor 规则，文档副本放在 `design/impeccable/`�
 | --- | --- |
 | `src/orca.h` / `src/orca.cpp` | 工具函数、内置极简 JSON 解析器、`orca` CLI 调用（CreateProcessW + 管道 + 清理环境变量）、`orca://` 深链打开 |
 | `src/appearance.h` / `src/appearance.cpp` | 读取 Orca 主题 / 字体 / UI 缩放：`settings.json` + 只读 SQLite（WAL、overflow 页）解析器 + 系统主题注册表 |
-| `src/main.cpp` | 数据模型与解析、快/慢/留档轮询线程、主题与字体、五页布局与 GDI 自绘、留档与筛选、全局搜索、键盘导航、折叠迷你条、提醒与状态栏、命中测试、异步分类型跳转、AppBar 停靠、Orca 窗口检测与伪最大化跟随、`--follow` 守护 |
-| `src/app.rc` / `src/app.ico` | 内嵌应用图标资源（资源 ID 1） |
+| `src/main.cpp` | 数据模型与解析、快/慢/留档轮询线程、主题与字体、五页布局与 GDI 自绘、tab 卡片与 GDI+ Agent 图标、筛选、全局搜索、键盘导航、折叠迷你条、提醒与状态栏、命中测试、异步分类型跳转、AppBar 停靠、Orca 窗口检测与伪最大化跟随、`--follow` 守护 |
+| `src/app.rc` / `src/app.ico` | 内嵌应用图标资源（资源 ID 1）与 Agent 图标（RCDATA 101–150） |
+| `src/agent-icons/` | Agent 图标 PNG（Orca 仓库彩色图标 + `make-agent-icons.js` 生成的单色 glyph） |
 | `tools/make-icon.js` | 纯 Node 生成多尺寸 ICO 与预览 PNG |
+| `tools/make-agent-icons.js` | 用无头 Chrome 把 Orca 内联 SVG Agent 图标渲染为 `src/agent-icons/glyph-*.png` |
 | `design/impeccable/` | 设计参考文档副本 |
 | `build.cmd` | 构建脚本（windres + g++） |
