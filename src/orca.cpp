@@ -90,10 +90,17 @@ std::wstring formatAgo(long long ms) {
   long long d = now - ms;
   if (d < 0) d = 0;
   long long sec = d / 1000;
-  if (sec < 60) return L"\u521a\u521a"; // 刚刚
-  if (sec < 3600) return std::to_wstring(sec / 60) + L"\u5206\u949f\u524d"; // N分钟前
-  if (sec < 86400) return std::to_wstring(sec / 3600) + L"\u5c0f\u65f6\u524d"; // N小时前
-  return std::to_wstring(sec / 86400) + L"\u5929\u524d"; // N天前
+  if (sec < 60) return L10(L"\u521a\u521a", L"just now"); // 刚刚
+  if (sec < 3600) {
+    return g_lang == 1 ? (std::to_wstring(sec / 60) + L"m ago")
+                       : (std::to_wstring(sec / 60) + L"\u5206\u949f\u524d"); // N分钟前
+  }
+  if (sec < 86400) {
+    return g_lang == 1 ? (std::to_wstring(sec / 3600) + L"h ago")
+                       : (std::to_wstring(sec / 3600) + L"\u5c0f\u65f6\u524d"); // N小时前
+  }
+  return g_lang == 1 ? (std::to_wstring(sec / 86400) + L"d ago")
+                     : (std::to_wstring(sec / 86400) + L"\u5929\u524d"); // N天前
 }
 
 std::wstring clockString(long long ms) {
@@ -343,12 +350,12 @@ bool parseJson(const std::wstring& text, JValue& out) {
 bool parseCliEnvelope(const std::wstring& out, JValue& result, std::wstring& err) {
   JValue root;
   if (!parseJson(out, root) || root.type != JValue::Object) {
-    err = L"\u65e0\u6cd5\u89e3\u6790 orca \u8f93\u51fa"; // 无法解析 orca 输出
+    err = L10(L"\u65e0\u6cd5\u89e3\u6790 orca \u8f93\u51fa", L"Failed to parse orca output"); // 无法解析 orca 输出
     return false;
   }
   const JValue* okv = root.get(L"ok");
   if (okv && okv->type == JValue::Bool && !okv->b) {
-    err = L"orca \u8fd4\u56de\u9519\u8bef"; // orca 返回错误
+    err = L10(L"orca \u8fd4\u56de\u9519\u8bef", L"orca returned an error"); // orca 返回错误
     const JValue* e = root.get(L"error");
     if (e) {
       const JValue* m = e->get(L"message");

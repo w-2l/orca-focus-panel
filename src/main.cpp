@@ -19,6 +19,10 @@
 
 using namespace orca;
 
+namespace orca {
+int g_lang = 0;  // 0 = 中文, 1 = English
+}
+
 #ifndef FW_SEMIBOLD
 #define FW_SEMIBOLD 600
 #endif
@@ -332,7 +336,7 @@ static bool parseNeedsItems(const std::wstring& out, const Bot& bot, std::vector
     double num = ji.getNum(L"number", 0);
     if (num > 0) it.number = std::to_wstring((long long)num);
     it.title = trim(ji.getStr(L"title"));
-    if (it.title.empty()) it.title = L"未命名条目";
+    if (it.title.empty()) it.title = L10(L"未命名条目", L"Untitled item");
     if (const JValue* q = ji.get(L"question"); q && q->type == JValue::Object) {
       it.question = firstLine(q->getStr(L"gist"));
       if (it.question.empty()) it.question = firstLine(q->getStr(L"text"));
@@ -363,7 +367,7 @@ static bool parseArchiveItems(const std::wstring& out, const Bot& bot, std::vect
     double num = ji.getNum(L"number", 0);
     if (num > 0) it.number = std::to_wstring((long long)num);
     it.title = trim(ji.getStr(L"title"));
-    if (it.title.empty()) it.title = L"未命名条目";
+    if (it.title.empty()) it.title = L10(L"未命名条目", L"Untitled item");
     it.closeNote = firstLine(ji.getStr(L"closeNote"));
     if (const JValue* q = ji.get(L"question"); q && q->type == JValue::Object) {
       it.question = firstLine(q->getStr(L"gist"));
@@ -470,7 +474,7 @@ static DWORD WINAPI fastPollThread(LPVOID) {
     std::wstring err;
     CliResult r = runOrca({L"bot", L"list", L"--json"}, 10000);
     bool ok = false;
-    if (!r.ok) err = r.err.empty() ? L"无法运行 orca" : r.err;
+    if (!r.ok) err = r.err.empty() ? L10(L"无法运行 orca", L"Cannot run orca") : r.err;
     else ok = parseBotList(r.out, base, err);
 
     if (!ok) {
@@ -482,7 +486,7 @@ static DWORD WINAPI fastPollThread(LPVOID) {
       G.doneTabs.clear();
       if (G.envHealth.empty()) G.envHealth.emplace_back(L"local", false);
       for (auto& h : G.envHealth) h.second = false;
-      G.fastError = L"无法连接 Orca";
+      G.fastError = L10(L"无法连接 Orca", L"Cannot connect to Orca");
       G.updatedFast = nowMs();
       ReleaseSRWLockExclusive(&g_stateLock);
       if (g_hwnd) PostMessageW(g_hwnd, WM_APP_REFRESH, 0, 0);
@@ -514,7 +518,7 @@ static DWORD WINAPI fastPollThread(LPVOID) {
       std::wstring e;
       CliResult rr = runOrca(args, 12000);
       if (!rr.ok) {
-        envErr[(size_t)idx] = rr.err.empty() ? L"无法运行 orca" : rr.err;
+        envErr[(size_t)idx] = rr.err.empty() ? L10(L"无法运行 orca", L"Cannot run orca") : rr.err;
         return;
       }
       if (!parseWorktreesJson(rr.out, env, envRows[(size_t)idx], e)) {
@@ -547,7 +551,7 @@ static DWORD WINAPI fastPollThread(LPVOID) {
       b.paused = bb.paused;
       b.self = bb.self;
       b.status = b.paused ? L"paused" : L"idle";
-      b.statusLabel = b.paused ? L"已暂停" : L"空闲";
+      b.statusLabel = b.paused ? L10(L"已暂停", L"Paused") : L10(L"空闲", L"Idle");
       int ei = envIndex(bb.env);
       if (ei >= 0 && envOk[(size_t)ei]) {
         const PsRow* match = nullptr;
@@ -570,16 +574,16 @@ static DWORD WINAPI fastPollThread(LPVOID) {
           }
           if (b.paused) {
             b.status = L"paused";
-            b.statusLabel = L"已暂停";
+            b.statusLabel = L10(L"已暂停", L"Paused");
           } else if (hasWorking || match->status == L"working") {
             b.status = L"working";
-            b.statusLabel = L"干活中";
+            b.statusLabel = L10(L"干活中", L"Working");
           } else if (hasWaiting) {
             b.status = L"waiting";
-            b.statusLabel = hasBlocked ? L"卡住了，等你" : L"等你回应";
+            b.statusLabel = hasBlocked ? L10(L"卡住了，等你", L"Blocked, needs you") : L10(L"等你回应", L"Waiting for you");
           } else {
             b.status = L"idle";
-            b.statusLabel = L"空闲";
+            b.statusLabel = L10(L"空闲", L"Idle");
           }
           b.unread = match->unread;
           b.lastActivityAt = match->lastActivityAt;
@@ -616,7 +620,7 @@ static DWORD WINAPI fastPollThread(LPVOID) {
         }
         std::wstring workspaceTitle = w.displayName;
         if (workspaceTitle.empty()) {
-          workspaceTitle = (!w.branch.empty() && w.branch != L"HEAD") ? w.branch : (w.repo.empty() ? L"工作区" : w.repo);
+          workspaceTitle = (!w.branch.empty() && w.branch != L"HEAD") ? w.branch : (w.repo.empty() ? L10(L"工作区", L"Workspace") : w.repo);
         }
         // best chat session for precise local tab jumps
         std::wstring bestSession;
@@ -696,7 +700,7 @@ static DWORD WINAPI fastPollThread(LPVOID) {
           if (c.title.empty()) c.title = firstLine(a.prompt, 80);
           if (c.title.empty()) c.title = firstLine(a.displayName, 80);
           if (c.title.empty()) c.title = firstLine(a.lastAssistantMessage, 80);
-          if (c.title.empty()) c.title = isWorking ? L"工作中" : L"已结束";
+          if (c.title.empty()) c.title = isWorking ? L10(L"工作中", L"Working") : L10(L"已结束", L"Finished");
           c.agentType = a.agentType;
           c.state = a.state;
           c.outcome = isWorking ? L"" : a.outcome;
@@ -754,10 +758,10 @@ static DWORD WINAPI fastPollThread(LPVOID) {
         }
       }
       for (auto& c : workingTabs) {
-        if (c.body.empty()) c.body = !c.prompt.empty() ? c.prompt : L"正在回复…";
+        if (c.body.empty()) c.body = !c.prompt.empty() ? c.prompt : L10(L"正在回复…", L"Replying…");
       }
       for (auto& c : doneTabs) {
-        if (c.body.empty()) c.body = !c.prompt.empty() ? c.prompt : L"（暂无回复）";
+        if (c.body.empty()) c.body = !c.prompt.empty() ? c.prompt : L10(L"（暂无回复）", L"(no reply yet)");
       }
     }
 
@@ -780,7 +784,7 @@ static DWORD WINAPI fastPollThread(LPVOID) {
     std::wstring fastError;
     for (int i = 0; i < n; i++) {
       if (!envOk[(size_t)i]) {
-        fastError = L"部分数据不可用（环境连接失败）";
+        fastError = L10(L"部分数据不可用（环境连接失败）", L"Some data unavailable (environment connection failed)");
         break;
       }
     }
@@ -816,16 +820,16 @@ static bool runItemListWithRetry(const std::vector<std::wstring>& args, const Bo
     if (attempt > 0) Sleep(400);
     CliResult rr = runOrca(args, 12000);
     if (!rr.ok) {
-      e = rr.err.empty() ? L"无法运行 orca" : rr.err;
+      e = rr.err.empty() ? L10(L"无法运行 orca", L"Cannot run orca") : rr.err;
       continue;
     }
     if (rr.timedOut) {
-      e = L"Orca 响应超时";
+      e = L10(L"Orca 响应超时", L"Orca timed out");
       continue;
     }
     e.clear();
     if (parse(rr.out, e)) return true;
-    if (e.empty()) e = L"orca 返回错误";
+    if (e.empty()) e = L10(L"orca 返回错误", L"orca returned an error");
   }
   if (containsCI(e, L"no bot named")) {
     logLine(std::wstring(tag) + L" skip stale bot " + b.name + L": " + firstLine(e, 100));
@@ -924,7 +928,7 @@ static DWORD WINAPI slowPollThread(LPVOID) {
       AcquireSRWLockExclusive(&g_stateLock);
       G.itemNeeds = std::move(items);
       G.chatPreview = std::move(previews);
-      G.slowError = anyErr ? L"部分待办读取失败" : L"";
+      G.slowError = anyErr ? L10(L"部分待办读取失败", L"Some items failed to load") : L"";
       G.updatedSlow = nowMs();
       ReleaseSRWLockExclusive(&g_stateLock);
     }
@@ -992,7 +996,7 @@ static DWORD WINAPI archivePollThread(LPVOID) {
     {
       AcquireSRWLockExclusive(&g_stateLock);
       G.archive = std::move(all);
-      G.archiveError = anyErr ? L"部分留档读取失败" : L"";
+      G.archiveError = anyErr ? L10(L"部分留档读取失败", L"Some archived items failed to load") : L"";
       G.archiveLoaded = true;
       G.updatedArchive = nowMs();
       ReleaseSRWLockExclusive(&g_stateLock);
@@ -1091,7 +1095,7 @@ static HWND g_searchEdit = nullptr;
 static WNDPROC g_oldEditProc = nullptr;
 static bool g_placeholderActive = true;
 static bool g_editFocused = false;
-static const wchar_t* kPlaceholder = L"搜索全部页面";
+static const wchar_t* placeholderText() { return L10(L"搜索全部页面", L"Search all pages"); }
 
 static Appearance g_app;
 static bool g_themeReady = false;
@@ -1131,7 +1135,7 @@ static HWND findOrcaMainWindow();
 static inline int S(int v) { return (int)llround((double)v * g_dpi * g_zoom / 96.0); }
 
 static std::wstring envLabel(const std::wstring& env) {
-  return env == L"local" ? L"本机" : env;
+  return env == L"local" ? L10(L"本机", L"Local") : env;
 }
 
 static void buildTheme(bool dark) {
@@ -1543,12 +1547,12 @@ static Metrics calcMetrics(int W, int H) {
 }
 
 static std::wstring archiveStatusLabel(const std::wstring& st) {
-  if (st == L"needs_you") return L"需要我";
-  if (st == L"in_progress") return L"进行中";
-  if (st == L"waiting") return L"等待中";
-  if (st == L"done") return L"已完成";
-  if (st == L"canceled") return L"已取消";
-  if (st == L"planned") return L"计划中";
+  if (st == L"needs_you") return L10(L"需要我", L"Needs you");
+  if (st == L"in_progress") return L10(L"进行中", L"In progress");
+  if (st == L"waiting") return L10(L"等待中", L"Waiting");
+  if (st == L"done") return L10(L"已完成", L"Done");
+  if (st == L"canceled") return L10(L"已取消", L"Cancelled");
+  if (st == L"planned") return L10(L"计划中", L"Planned");
   return st;
 }
 
@@ -1582,7 +1586,11 @@ static int segAt(int x, const Metrics& m) {
   return x < mid ? 0 : 1;
 }
 
-static const wchar_t* kChipLabels[6] = {L"全部", L"需要我", L"进行中", L"等待中", L"已完成", L"已取消"};
+static const wchar_t* chipLabel(int i) {
+  static const wchar_t* zh[6] = {L"全部", L"需要我", L"进行中", L"等待中", L"已完成", L"已取消"};
+  static const wchar_t* en[6] = {L"All", L"Needs", L"Active", L"Waiting", L"Done", L"Cancelled"};
+  return g_lang == 1 ? en[i] : zh[i];
+}
 static const wchar_t* kArchiveStatusByChip[6] = {L"", L"needs_you", L"in_progress", L"waiting", L"done", L"canceled"};
 
 static void rebuildChipRanges(const Metrics& m) {
@@ -1590,8 +1598,8 @@ static void rebuildChipRanges(const Metrics& m) {
   HDC dc = g_hwnd ? GetDC(g_hwnd) : nullptr;
   int x = m.pad;
   for (int i = 0; i < 6; i++) {
-    int tw = (dc && g_fMeta) ? textW(dc, kChipLabels[i], g_fMeta) : S(22);
-    int w = tw + S(12);
+    int tw = (dc && g_fMeta) ? textW(dc, chipLabel(i), g_fMeta) : S(22);
+    int w = tw + S(10);
     g_chipRanges.emplace_back(x, x + w);
     x += w + S(3);
   }
@@ -2080,7 +2088,11 @@ static int listPageStep() {
 // Row painting
 // =====================================================================
 
-static const wchar_t* kTabLabels[PAGE_COUNT] = {L"总览", L"需要我", L"未读", L"工作中", L"Bots"};
+static const wchar_t* tabLabel(int i) {
+  static const wchar_t* zh[PAGE_COUNT] = {L"总览", L"需要我", L"未读", L"工作中", L"Bots"};
+  static const wchar_t* en[PAGE_COUNT] = {L"Overview", L"Needs", L"Unread", L"Working", L"Bots"};
+  return g_lang == 1 ? en[i] : zh[i];
+}
 
 static RECT tabRectReal(const Metrics& m, int i) {
   int x0 = S(8);
@@ -2137,7 +2149,7 @@ static int tileAt(int x, const Metrics& m) {
 static void paintTiles(HDC dc, int y, const Metrics& m) {
   int gap = S(8);
   int tw = tileW(m);
-  const wchar_t* labels[3] = {L"需要我", L"未读", L"工作中"};
+  const wchar_t* labels[3] = {L10(L"需要我", L"Needs You"), L10(L"未读", L"Unread"), L10(L"工作中", L"Working")};
   int counts[3] = {g_countNeeds, g_countUnread, g_countWorking};
   COLORREF colors[3] = {g_th.amber, g_th.blue, g_th.green};
   for (int i = 0; i < 3; i++) {
@@ -2200,7 +2212,7 @@ static void paintTabCard(HDC dc, const UiRow& r, int y, const Metrics& m) {
   // right-aligned time: working tabs say 现在 within the first minute, finished tabs use relative time
   std::wstring ago;
   if (c.working) {
-    if (c.updatedAt <= 0 || nowMs() - c.updatedAt < 60000) ago = L"现在";
+    if (c.updatedAt <= 0 || nowMs() - c.updatedAt < 60000) ago = L10(L"现在", L"now");
     else ago = formatAgo(c.updatedAt);
   } else {
     ago = formatAgo(c.updatedAt);
@@ -2239,7 +2251,7 @@ static void paintRow(HDC dc, const UiRow& r, int y, const Metrics& m) {
     case UiRow::Updated: {
       if (g_ui.updatedAt > 0) {
         RECT tr{m.pad + S(2), y, W - m.pad, y + S(18)};
-        drawText(dc, L"更新于 " + clockString(g_ui.updatedAt), tr, g_fMeta, g_th.dim,
+        drawText(dc, L10(L"更新于 ", L"Updated ") + clockString(g_ui.updatedAt), tr, g_fMeta, g_th.dim,
                  DT_SINGLELINE | DT_VCENTER | DT_LEFT);
       }
       break;
@@ -2247,10 +2259,10 @@ static void paintRow(HDC dc, const UiRow& r, int y, const Metrics& m) {
     case UiRow::Sec: {
       std::wstring label;
       switch (r.index) {
-        case 1: label = L"需要我 · " + std::to_wstring(r.sub); break;
-        case 2: label = L"未读 · " + std::to_wstring(r.sub); break;
-        case 3: label = L"工作中 · " + std::to_wstring(r.sub); break;
-        case 5: label = L"留档 · " + std::to_wstring(r.sub); break;
+        case 1: label = L10(L"需要我 · ", L"Needs You · ") + std::to_wstring(r.sub); break;
+        case 2: label = L10(L"未读 · ", L"Unread · ") + std::to_wstring(r.sub); break;
+        case 3: label = L10(L"工作中 · ", L"Working · ") + std::to_wstring(r.sub); break;
+        case 5: label = L10(L"留档 · ", L"Archived · ") + std::to_wstring(r.sub); break;
         default: label = L"Bots · " + std::to_wstring(r.sub); break;
       }
       RECT tr{m.pad + S(2), y + S(6), W - m.pad, y + S(30)};
@@ -2259,7 +2271,7 @@ static void paintRow(HDC dc, const UiRow& r, int y, const Metrics& m) {
     }
     case UiRow::More: {
       bool hover = r.key == g_hoverKey;
-      std::wstring label = L"查看全部 " + std::to_wstring(r.sub);
+      std::wstring label = L10(L"查看全部 ", L"View all ") + std::to_wstring(r.sub);
       int tw = textW(dc, label, g_fItemSub);
       RECT tr{m.pad + S(2), y, m.pad + S(2) + tw + S(4), y + S(28)};
       drawText(dc, label, tr, g_fItemSub, hover ? g_th.text : g_th.muted, DT_SINGLELINE | DT_VCENTER | DT_LEFT);
@@ -2285,9 +2297,9 @@ static void paintRow(HDC dc, const UiRow& r, int y, const Metrics& m) {
       RECT rq{card.left + S(26), card.top + S(25), card.right - S(12), card.top + S(43)};
       drawText(dc, it.question, rq, g_fItemSub, g_th.muted, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
 
-      std::wstring meta = (it.bot.empty() ? L"工作区" : it.bot) + L" · " + envLabel(it.env);
+      std::wstring meta = (it.bot.empty() ? L10(L"工作区", L"Workspace") : it.bot) + L" · " + envLabel(it.env);
       if (!it.number.empty()) meta += L" · #" + it.number;
-      else if (it.isAgent) meta += it.state == L"blocked" ? L" · 卡住了" : L" · 等你回应";
+      else if (it.isAgent) meta += it.state == L"blocked" ? L10(L" · 卡住了", L" · blocked") : L10(L" · 等你回应", L" · waiting for you");
       std::wstring ago = formatAgo(it.updatedAt);
       RECT rm{card.left + S(26), card.top + S(42), card.right - S(12), card.top + S(58)};
       if (!ago.empty()) {
@@ -2310,7 +2322,7 @@ static void paintRow(HDC dc, const UiRow& r, int y, const Metrics& m) {
         RECT inner{seg.left + S(2), seg.top + S(2), seg.right - S(2), seg.bottom - S(2)};
         if (active) drawRoundRect(dc, inner, S(7), g_th.cardSel, g_th.borderSel, true);
         else if (hover) drawRoundRect(dc, inner, S(7), g_th.cardHover, 0, false);
-        std::wstring label = (i == 0 ? L"待处理 " : L"留档 ") + std::to_wstring(i == 0 ? g_countNeeds : g_countArchive);
+        std::wstring label = (i == 0 ? L10(L"待处理 ", L"Pending ") : L10(L"留档 ", L"Archived ")) + std::to_wstring(i == 0 ? g_countNeeds : g_countArchive);
         HFONT f = active ? g_fTabActive : g_fTab;
         COLORREF tc = active ? g_th.text : (hover ? g_th.textSoft : g_th.muted);
         drawText(dc, label, seg, f, tc, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_END_ELLIPSIS);
@@ -2326,7 +2338,7 @@ static void paintRow(HDC dc, const UiRow& r, int y, const Metrics& m) {
         COLORREF border = active ? g_th.borderSel : (hover ? g_th.borderHover : g_th.border);
         COLORREF tc = active ? g_th.text : (hover ? g_th.textSoft : g_th.muted);
         drawRoundRect(dc, cr, S(12), fill, border, true);
-        drawText(dc, kChipLabels[i], cr, g_fMeta, tc, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_END_ELLIPSIS);
+        drawText(dc, chipLabel(i), cr, g_fMeta, tc, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_END_ELLIPSIS);
       }
       break;
     }
@@ -2355,7 +2367,7 @@ static void paintRow(HDC dc, const UiRow& r, int y, const Metrics& m) {
       RECT rs{card.left + S(26), card.top + S(25), card.right - S(12), card.top + S(43)};
       drawText(dc, sub, rs, g_fItemSub, g_th.muted, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
 
-      std::wstring meta = (it.bot.empty() ? L"工作区" : it.bot) + L" · " + envLabel(it.env);
+      std::wstring meta = (it.bot.empty() ? L10(L"工作区", L"Workspace") : it.bot) + L" · " + envLabel(it.env);
       if (!it.number.empty()) meta += L" · #" + it.number;
       std::wstring ago = formatAgo(it.status == L"done" || it.status == L"canceled" ? (it.closedAt ? it.closedAt : it.updatedAt) : it.updatedAt);
       RECT rm{card.left + S(26), card.top + S(42), card.right - S(12), card.top + S(58)};
@@ -2397,7 +2409,7 @@ static void paintRow(HDC dc, const UiRow& r, int y, const Metrics& m) {
       };
       appendPart(u.preview);
       if (sub.empty() || u.preview.empty()) appendPart(u.repo);
-      if (sub.empty()) sub = L"（暂无消息摘要）";
+      if (sub.empty()) sub = L10(L"（暂无消息摘要）", L"(no preview)");
       RECT rs{card.left + S(26), card.top + S(25), card.right - S(12), card.top + S(45)};
       drawText(dc, sub, rs, g_fItemSub, g_th.muted, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
       break;
@@ -2406,7 +2418,8 @@ static void paintRow(HDC dc, const UiRow& r, int y, const Metrics& m) {
       int right = W - m.pad;
       if (g_workSeg == 1) {
         // range pill: "近 N 天 ▾" on the right of the capsule row (已完成 only)
-        std::wstring txt = L"近 " + std::to_wstring(g_archiveDays) + L" 天";
+        std::wstring txt = g_lang == 1 ? (L"Last " + std::to_wstring(g_archiveDays) + L" days")
+                                       : (L"近 " + std::to_wstring(g_archiveDays) + L" 天");
         int tw = textW(dc, txt, g_fMeta);
         int pw = S(10) + tw + S(3) + S(14) + S(8);
         int ph = S(22);
@@ -2431,7 +2444,7 @@ static void paintRow(HDC dc, const UiRow& r, int y, const Metrics& m) {
         if (active) drawRoundRect(dc, inner, S(7), g_th.cardSel, g_th.borderSel, true);
         else if (hover) drawRoundRect(dc, inner, S(7), g_th.cardHover, 0, false);
         std::wstring label =
-            (i == 0 ? L"工作中 " : L"已完成 ") + std::to_wstring(i == 0 ? g_countWorking : g_countDoneTabs);
+            (i == 0 ? L10(L"工作中 ", L"Working ") : L10(L"已完成 ", L"Done ")) + std::to_wstring(i == 0 ? g_countWorking : g_countDoneTabs);
         HFONT f = active ? g_fTabActive : g_fTab;
         COLORREF tc = active ? g_th.text : (hover ? g_th.textSoft : g_th.muted);
         drawText(dc, label, seg, f, tc, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_END_ELLIPSIS);
@@ -2442,7 +2455,7 @@ static void paintRow(HDC dc, const UiRow& r, int y, const Metrics& m) {
       paintTabCard(dc, r, y, m);
       break;
     case UiRow::ArcHeader: {
-      std::wstring label = L"已完成 · " + std::to_wstring(r.sub);
+      std::wstring label = L10(L"已完成 · ", L"Done · ") + std::to_wstring(r.sub);
       RECT tr{m.pad + S(2), y + S(6), W - m.pad, y + S(30)};
       drawText(dc, label, tr, g_fSection, g_th.section, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
       break;
@@ -2470,11 +2483,11 @@ static void paintRow(HDC dc, const UiRow& r, int y, const Metrics& m) {
 
       std::wstring right;
       COLORREF rc = g_th.dim;
-      if (b.paused) { right = L"已暂停"; rc = g_th.dim; }
-      else if (b.status == L"working") { right = L"工作中"; rc = g_th.green; }
+      if (b.paused) { right = L10(L"已暂停", L"Paused"); rc = g_th.dim; }
+      else if (b.status == L"working") { right = L10(L"工作中", L"Working"); rc = g_th.green; }
       else if (b.status == L"waiting") { right = b.statusLabel; rc = g_th.amber; }
-      else if (b.hasNeeds) { right = L"等你拍板"; rc = g_th.amber; }
-      else if (b.unread) { right = L"新回复"; rc = g_th.blue; }
+      else if (b.hasNeeds) { right = L10(L"等你拍板", L"Needs you"); rc = g_th.amber; }
+      else if (b.unread) { right = L10(L"新回复", L"New reply"); rc = g_th.blue; }
       else { right = formatAgo(b.lastActivityAt); rc = g_th.dim; }
       RECT rstat{rr.right - S(104), rr.top, rr.right - S(10), rr.bottom};
       drawText(dc, right, rstat, g_fBotStatus, rc, DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_END_ELLIPSIS);
@@ -2483,13 +2496,13 @@ static void paintRow(HDC dc, const UiRow& r, int y, const Metrics& m) {
     case UiRow::Quiet: {
       std::wstring msg;
       switch (r.sub) {
-        case 0: msg = L"正在读取 Orca…"; break;
-        case 1: msg = L"没有需要你决定的事"; break;
-        case 2: msg = L"没有未读消息"; break;
-        case 3: msg = L"现在没有正在工作的 Agent"; break;
-        case 4: msg = L"没有匹配的结果"; break;
-        case 7: msg = L"正在读取留档…"; break;
-        default: msg = L"还没有 Bot"; break;
+        case 0: msg = L10(L"正在读取 Orca…", L"Reading Orca…"); break;
+        case 1: msg = L10(L"没有需要你决定的事", L"Nothing needs your decision"); break;
+        case 2: msg = L10(L"没有未读消息", L"No unread messages"); break;
+        case 3: msg = L10(L"现在没有正在工作的 Agent", L"No agents working right now"); break;
+        case 4: msg = L10(L"没有匹配的结果", L"No matching results"); break;
+        case 7: msg = L10(L"正在读取留档…", L"Loading archived items…"); break;
+        default: msg = L10(L"还没有 Bot", L"No Bots yet"); break;
       }
       RECT tr{m.pad + S(2), y + S(2), W - m.pad, y + S(28)};
       drawText(dc, msg, tr, g_fItemSub, g_th.dim, DT_SINGLELINE | DT_VCENTER | DT_LEFT);
@@ -2499,9 +2512,9 @@ static void paintRow(HDC dc, const UiRow& r, int y, const Metrics& m) {
       RECT card{m.pad, y, W - m.pad, y + S(70)};
       drawRoundRect(dc, card, S(10), g_th.card, g_th.border, true);
       RECT r1{card.left + S(14), card.top + S(12), card.right - S(14), card.top + S(32)};
-      drawText(dc, L"一切安静 · 没有待办", r1, g_fItemTitle, g_th.textSoft, DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+      drawText(dc, L10(L"一切安静 · 没有待办", L"All quiet · nothing to do"), r1, g_fItemTitle, g_th.textSoft, DT_SINGLELINE | DT_VCENTER | DT_LEFT);
       RECT r2{card.left + S(14), card.top + S(35), card.right - S(14), card.top + S(53)};
-      drawText(dc, L"Orca 有新动态时会自动出现在这里", r2, g_fMeta, g_th.dim,
+      drawText(dc, L10(L"Orca 有新动态时会自动出现在这里", L"New Orca activity will show up here automatically"), r2, g_fMeta, g_th.dim,
                DT_SINGLELINE | DT_VCENTER | DT_LEFT);
       break;
     }
@@ -2509,21 +2522,22 @@ static void paintRow(HDC dc, const UiRow& r, int y, const Metrics& m) {
       bool hasQuery = !trim(g_query).empty();
       std::wstring title, hint;
       if (hasQuery) {
-        title = L"没有匹配的结果";
-        hint = L"试试别的关键词，或按 Esc 清空搜索";
+        title = L10(L"没有匹配的结果", L"No matching results");
+        hint = L10(L"试试别的关键词，或按 Esc 清空搜索", L"Try another keyword, or press Esc to clear the search");
       } else {
         switch (r.sub) {
-          case 1: title = L"没有需要你决定的事"; hint = L"Orca 里有等你确认的条目时会出现在这里"; break;
-          case 2: title = L"没有未读消息"; hint = L"Bot 发来的新回复会出现在这里"; break;
-          case 3: title = L"现在没有正在工作的 Agent"; hint = L"Agent 开始工作后，可从卡片直接跳到对应标签页"; break;
-          case 5: title = L"留档还是空的"; hint = L"Bot 的已完成、已取消等条目会归档到这里"; break;
-          case 6: title = L"没有符合条件的留档"; hint = L"换个状态筛选试试"; break;
-          case 8: title = L"还没有已完成的会话"; hint = L"Agent 结束工作后会出现在这里"; break;
+          case 1: title = L10(L"没有需要你决定的事", L"Nothing needs your decision"); hint = L10(L"Orca 里有等你确认的条目时会出现在这里", L"Items waiting for you in Orca show up here"); break;
+          case 2: title = L10(L"没有未读消息", L"No unread messages"); hint = L10(L"Bot 发来的新回复会出现在这里", L"New replies from Bots will show up here"); break;
+          case 3: title = L10(L"现在没有正在工作的 Agent", L"No agents working right now"); hint = L10(L"Agent 开始工作后，可从卡片直接跳到对应标签页", L"Once an agent starts working, click its card to jump to the tab"); break;
+          case 5: title = L10(L"留档还是空的", L"No archived items yet"); hint = L10(L"Bot 的已完成、已取消等条目会归档到这里", L"Done, cancelled and other closed items from Bots will be archived here"); break;
+          case 6: title = L10(L"没有符合条件的留档", L"No archived items match"); hint = L10(L"换个状态筛选试试", L"Try another status filter"); break;
+          case 8: title = L10(L"还没有已完成的会话", L"No finished sessions yet"); hint = L10(L"Agent 结束工作后会出现在这里", L"Sessions appear here after their agent finishes"); break;
           case 9:
-            title = L"近 " + std::to_wstring(g_archiveDays) + L" 天内没有已完成的会话";
-            hint = L"点上方的时间范围可查看更早的";
+            title = g_lang == 1 ? (L"No finished sessions in the last " + std::to_wstring(g_archiveDays) + L" days")
+                                : (L"近 " + std::to_wstring(g_archiveDays) + L" 天内没有已完成的会话");
+            hint = L10(L"点上方的时间范围可查看更早的", L"Use the range above to see earlier sessions");
             break;
-          default: title = L"还没有 Bot"; hint = L"在 Orca 里创建 Bot 后会出现在这里"; break;
+          default: title = L10(L"还没有 Bot", L"No Bots yet"); hint = L10(L"在 Orca 里创建 Bot 后会出现在这里", L"Bots created in Orca will show up here"); break;
         }
       }
       RECT rt{m.pad, y + S(44), W - m.pad, y + S(68)};
@@ -2610,7 +2624,7 @@ static void paintAll(HDC dc, int W, int H) {
     drawLogoVector(dc, logo, g_th.logoBg, g_th.logoFg);
 
     RECT tr{m.pad + bs + S(8), 0, W - S(122), m.headerH};
-    drawText(dc, L"Orca 指挥台", tr, g_fTitle, g_th.text, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
+    drawText(dc, L10(L"Orca 指挥台", L"Orca Panel"), tr, g_fTitle, g_th.text, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
 
     RECT closeR, pinR, refreshR, foldR;
     headerButtons(W, m.headerH, &closeR, &pinR, &refreshR, &foldR);
@@ -2642,7 +2656,7 @@ static void paintAll(HDC dc, int W, int H) {
     bool hover = (g_hoverTab == i);
     COLORREF fill = active ? g_th.cardSel : (hover ? g_th.cardHover : g_th.bg);
     if (active || hover) drawRoundRect(dc, tab, S(8), fill, active ? g_th.border : 0, active);
-    std::wstring label = kTabLabels[i];
+    std::wstring label = tabLabel(i);
     int count = tabCount(i);
     HFONT f = active ? g_fTabActive : g_fTab;
     COLORREF lc = active ? g_th.text : g_th.muted;
@@ -2719,7 +2733,7 @@ static void paintAll(HDC dc, int W, int H) {
     fillColor(dc, tl, g_th.border);
     int cy = stop + 1 + (m.statusH - 1) / 2;
     int x = m.pad;
-    std::wstring up = g_ui.updatedAt > 0 ? (L"更新于 " + clockString(g_ui.updatedAt)) : L"更新中…";
+    std::wstring up = g_ui.updatedAt > 0 ? (std::wstring(L10(L"更新于 ", L"Updated ")) + clockString(g_ui.updatedAt)) : L10(L"更新中…", L"Updating…");
     int uw = textW(dc, up, g_fMeta);
     RECT ru{x, stop + 1, x + uw + S(2), stop + m.statusH};
     drawText(dc, up, ru, g_fMeta, g_th.dim, DT_SINGLELINE | DT_VCENTER | DT_LEFT);
@@ -2734,8 +2748,8 @@ static void paintAll(HDC dc, int W, int H) {
       drawDot(dc, x + S(3), cy, S(3), e.second ? g_th.green : g_th.red);
       x += S(10);
     }
-    std::wstring right = L"今日完成 " + std::to_wstring(g_todayDone);
-    if (g_dnd) right += L" · 静音";
+    std::wstring right = L10(L"今日完成 ", L"Done today ") + std::to_wstring(g_todayDone);
+    if (g_dnd) right += L10(L" · 静音", L" · muted");
     int rw = textW(dc, right, g_fMeta);
     RECT rr{W - m.pad - rw - S(2), stop + 1, W - m.pad, stop + m.statusH};
     drawText(dc, right, rr, g_fMeta, g_th.dim, DT_SINGLELINE | DT_VCENTER | DT_RIGHT);
@@ -3021,7 +3035,8 @@ static void savePageState() {
                   ",\"dnd\":" + (g_dnd ? "1" : "0") +
                   ",\"sound\":" + (g_soundOn ? "1" : "0") +
                   ",\"follow\":" + (g_autoStart ? "1" : "0") +
-                  ",\"archiveDays\":" + std::to_string(g_archiveDays) + "}\n";
+                  ",\"archiveDays\":" + std::to_string(g_archiveDays) +
+                  ",\"lang\":\"" + (g_lang == 1 ? "en" : "zh") + "\"}\n";
   std::wstring path = logDir() + L"\\state.json";
   HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL,
                          nullptr);
@@ -3032,7 +3047,11 @@ static void savePageState() {
   }
 }
 
+// Default UI language follows the Windows display language (Chinese → 中文, anything else → English).
+static int systemLang() { return (GetUserDefaultUILanguage() & 0x3FF) == 0x04 ? 0 : 1; }
+
 static void loadPageState() {
+  g_lang = systemLang();
   std::wstring path = logDir() + L"\\state.json";
   HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                          OPEN_EXISTING, 0, nullptr);
@@ -3058,6 +3077,12 @@ static void loadPageState() {
         if (d > 365) d = 365;
         g_archiveDays = d;
       }
+      if (const JValue* lv = j.get(L"lang")) {
+        if (lv->type == JValue::String) {
+          if (lv->str == L"en") g_lang = 1;
+          else if (lv->str == L"zh") g_lang = 0;
+        }
+      }
     }
   }
   CloseHandle(h);
@@ -3068,7 +3093,7 @@ static void clearSearch() {
   g_selectedKey.clear();
   if (g_searchEdit) {
     g_placeholderActive = true;
-    SetWindowTextW(g_searchEdit, kPlaceholder);
+    SetWindowTextW(g_searchEdit, placeholderText());
   }
 }
 
@@ -3174,7 +3199,7 @@ static std::wstring joinArgs(const std::vector<std::wstring>& args) {
 
 static DWORD WINAPI openJobThread(LPVOID p) {
   OpenJob* job = (OpenJob*)p;
-  std::wstring lastErr = L"缺少跳转信息";
+  std::wstring lastErr = L10(L"缺少跳转信息", L"Missing jump target");
   bool done = false;
   for (const auto& s : job->steps) {
     ULONGLONG t0 = GetTickCount64();
@@ -3188,14 +3213,14 @@ static DWORD WINAPI openJobThread(LPVOID p) {
         done = true;
         break;
       }
-      lastErr = L"无法唤起 Orca";
+      lastErr = L10(L"无法唤起 Orca", L"Cannot wake Orca");
     } else {
       CliResult r = runOrca(s.args, 8000);
       JValue res;
       std::wstring err;
       bool ok = r.ok && !r.timedOut && r.exitCode == 0 && parseCliEnvelope(r.out, res, err);
-      if (r.timedOut) err = L"Orca 响应超时";
-      else if (!r.ok) err = r.err.empty() ? L"无法运行 orca" : r.err;
+      if (r.timedOut) err = L10(L"Orca 响应超时", L"Orca timed out");
+      else if (!r.ok) err = r.err.empty() ? L10(L"无法运行 orca", L"Cannot run orca") : r.err;
       ULONGLONG dt = GetTickCount64() - t0;
       logLine(L"open " + job->label + L" cli=" + joinArgs(s.args) + L" ok=" + (ok ? L"1" : L"0") +
               L" ms=" + std::to_wstring(dt) + (ok ? L"" : L" err=" + firstLine(err, 80)));
@@ -3208,7 +3233,7 @@ static DWORD WINAPI openJobThread(LPVOID p) {
     }
   }
   if (!done && job->hwnd) {
-    std::wstring* msg = new std::wstring(L"无法跳转：" + firstLine(lastErr, 40));
+    std::wstring* msg = new std::wstring(L10(L"无法跳转：", L"Cannot jump: ") + firstLine(lastErr, 40));
     if (!PostMessageW(job->hwnd, WM_APP_TOAST, 0, (LPARAM)msg)) delete msg;
   }
   if (job->hwnd) PostMessageW(job->hwnd, WM_APP_OPEN_DONE, 0, 0);
@@ -3222,7 +3247,7 @@ static void scheduleReconcile() {
 
 static bool startOpenJob(const std::wstring& label, std::vector<OpenStep> steps) {
   if (steps.empty()) {
-    showToast(L"缺少跳转信息，无法打开");
+    showToast(L10(L"缺少跳转信息，无法打开", L"Missing jump target, cannot open"));
     return false;
   }
   OpenJob* job = new OpenJob{label, std::move(steps), g_hwnd};
@@ -3233,14 +3258,14 @@ static bool startOpenJob(const std::wstring& label, std::vector<OpenStep> steps)
     return true;
   }
   delete job;
-  showToast(L"无法启动跳转");
+  showToast(L10(L"无法启动跳转", L"Cannot start jump"));
   return false;
 }
 
 static void jumpTo(const std::wstring& key, const std::wstring& label, JumpTarget t) {
   std::vector<OpenStep> steps = buildJumpSteps(t);
   if (steps.empty()) {
-    showToast(L"缺少跳转信息，无法打开");
+    showToast(L10(L"缺少跳转信息，无法打开", L"Missing jump target, cannot open"));
     return;
   }
   if (!key.empty()) {
@@ -3279,7 +3304,7 @@ static void handleRowClick(const UiRow& r, int x, int y, const Metrics& m) {
         jumpTo(r.key, L"need " + it.bot + L" agent", t);
       } else {
         if (botId.empty()) {
-          showToast(L"缺少 Bot 信息，无法打开");
+          showToast(L10(L"缺少 Bot 信息，无法打开", L"Missing Bot info, cannot open"));
           return;
         }
         g_selectedKey = r.key;
@@ -3294,7 +3319,7 @@ static void handleRowClick(const UiRow& r, int x, int y, const Metrics& m) {
       ArchiveItem it = g_archiveVisible[(size_t)r.index];
       std::wstring botId = it.botId.empty() ? findBotId(it.env, it.bot) : it.botId;
       if (botId.empty()) {
-        showToast(L"缺少 Bot 信息，无法打开");
+        showToast(L10(L"缺少 Bot 信息，无法打开", L"Missing Bot info, cannot open"));
         return;
       }
       g_selectedKey = r.key;
@@ -3340,7 +3365,7 @@ static void handleRowClick(const UiRow& r, int x, int y, const Metrics& m) {
       t.preferWorkspace = false;
       std::vector<OpenStep> steps = buildJumpSteps(t);
       if (steps.empty()) {
-        showToast(L"缺少 Bot 信息，无法打开");
+        showToast(L10(L"缺少 Bot 信息，无法打开", L"Missing Bot info, cannot open"));
         return;
       }
       // Optimistic: remove from unread immediately, reconcile with the server shortly after.
@@ -3355,7 +3380,7 @@ static void handleRowClick(const UiRow& r, int x, int y, const Metrics& m) {
       if (r.index < 0 || r.index >= (int)g_botsVisible.size()) return;
       const Bot& b = g_botsVisible[(size_t)r.index];
       if (b.id.empty()) {
-        showToast(L"缺少 Bot ID，无法打开");
+        showToast(L10(L"缺少 Bot ID，无法打开", L"Missing Bot ID, cannot open"));
         return;
       }
       g_selectedKey = r.key;
@@ -3451,14 +3476,14 @@ static void toggleDnd() {
   g_dnd = !g_dnd;
   if (g_dnd) dismissNotify();
   savePageState();
-  showToast(g_dnd ? L"免打扰已开启" : L"免打扰已关闭");
+  showToast(g_dnd ? L10(L"免打扰已开启", L"Do Not Disturb on") : L10(L"免打扰已关闭", L"Do Not Disturb off"));
   logLine(g_dnd ? L"dnd on" : L"dnd off");
 }
 
 static void toggleSound() {
   g_soundOn = !g_soundOn;
   savePageState();
-  showToast(g_soundOn ? L"提示音已开启" : L"提示音已关闭");
+  showToast(g_soundOn ? L10(L"提示音已开启", L"Sound on") : L10(L"提示音已关闭", L"Sound off"));
   if (g_soundOn) MessageBeep(MB_ICONASTERISK);
   logLine(g_soundOn ? L"sound on" : L"sound off");
 }
@@ -3575,13 +3600,13 @@ static int followMain() {
 static void toggleAutoStart() {
   bool nv = !g_autoStart;
   if (!setAutoStart(nv)) {
-    showToast(L"设置随 Orca 启动失败");
+    showToast(L10(L"设置随 Orca 启动失败", L"Failed to change Start with Orca"));
     return;
   }
   g_autoStart = nv;
   savePageState();
   if (nv) startFollowDaemon();
-  showToast(g_autoStart ? L"已开启随 Orca 启动" : L"已关闭随 Orca 启动");
+  showToast(g_autoStart ? L10(L"已开启随 Orca 启动", L"Start with Orca on") : L10(L"已关闭随 Orca 启动", L"Start with Orca off"));
   logLine(g_autoStart ? L"follow on" : L"follow off");
 }
 
@@ -3596,14 +3621,16 @@ static void setArchiveDays(int d) {
   savePageState();
   RebuildLayout();
   if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
-  showToast(L"已完成范围：近 " + std::to_wstring(d) + L" 天");
+  showToast(g_lang == 1 ? (L"Done range: last " + std::to_wstring(d) + L" days")
+                        : (L"已完成范围：近 " + std::to_wstring(d) + L" 天"));
   logLine(L"archive days " + std::to_wstring(d));
 }
 
 static void showArchiveRangeMenu(int sx, int sy) {
   HMENU menu = CreatePopupMenu();
   for (int i = 0; i < 4; i++) {
-    std::wstring label = L"近 " + std::to_wstring(kArchivePresets[i]) + L" 天";
+    std::wstring label = g_lang == 1 ? (L"Last " + std::to_wstring(kArchivePresets[i]) + L" days")
+                                     : (L"近 " + std::to_wstring(kArchivePresets[i]) + L" 天");
     UINT flags = MF_STRING | (g_archiveDays == kArchivePresets[i] ? MF_CHECKED : 0);
     AppendMenuW(menu, flags, (UINT)(kArchiveCmdBase + i), label.c_str());
   }
@@ -3611,6 +3638,20 @@ static void showArchiveRangeMenu(int sx, int sy) {
   int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, sx, sy, 0, g_hwnd, nullptr);
   DestroyMenu(menu);
   if (cmd >= kArchiveCmdBase && cmd < kArchiveCmdBase + 4) setArchiveDays(kArchivePresets[cmd - kArchiveCmdBase]);
+}
+
+static const wchar_t* windowTitle() { return L10(L"Orca 指挥台", L"Orca Panel"); }
+
+static void toggleLanguage() {
+  g_lang = (g_lang == 1) ? 0 : 1;
+  savePageState();
+  if (g_hwnd) SetWindowTextW(g_hwnd, windowTitle());
+  if (g_searchEdit && g_placeholderActive) SetWindowTextW(g_searchEdit, placeholderText());
+  RebuildLayout();
+  wakeAll();  // refresh localized strings produced by the poll threads (status labels, errors)
+  if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
+  showToast(g_lang == 1 ? L"Language: English" : L"语言：简体中文");
+  logLine(g_lang == 1 ? L"lang en" : L"lang zh");
 }
 
 static void handleMenuCmd(int cmd) {
@@ -3626,6 +3667,7 @@ static void handleMenuCmd(int cmd) {
     case 1005: toggleDnd(); break;
     case 1006: toggleCollapsed(); break;
     case 1007: toggleAutoStart(); break;
+    case 1030: toggleLanguage(); break;
     default: break;
   }
 }
@@ -3765,14 +3807,17 @@ static void applySnapshot() {
     if ((!newNeeds.empty() || !newUnread.empty()) && !g_dnd) {
       auto part = [](const wchar_t* prefix, const std::vector<std::wstring>& v, const wchar_t* unit) {
         std::wstring out = std::wstring(prefix) + firstLine(v[0], 18);
-        if (v.size() > 1) out += L" 等 " + std::to_wstring(v.size()) + L" " + unit;
+        if (v.size() > 1) {
+          out += g_lang == 1 ? (L" +" + std::to_wstring(v.size() - 1) + L" more")
+                             : (L" 等 " + std::to_wstring(v.size()) + L" " + unit);
+        }
         return out;
       };
       std::wstring msg;
-      if (!newNeeds.empty()) msg += part(L"需要你：", newNeeds, L"项");
+      if (!newNeeds.empty()) msg += part(L10(L"需要你：", L"Needs you: "), newNeeds, L"项");
       if (!newUnread.empty()) {
         if (!msg.empty()) msg += L" · ";
-        msg += part(L"新未读：", newUnread, L"条");
+        msg += part(L10(L"新未读：", L"New unread: "), newUnread, L"条");
       }
       g_notify = msg;
       g_notifyUntil = GetTickCount64() + 8000;
@@ -3895,15 +3940,18 @@ static LRESULT CALLBACK EditProc(HWND h, UINT msg, WPARAM wParam, LPARAM lParam)
 
 static void showContextMenu(int sx, int sy) {
   HMENU menu = CreatePopupMenu();
-  AppendMenuW(menu, MF_STRING, 1001, L"立即刷新\tF5");
-  AppendMenuW(menu, MF_STRING | (g_topmost ? MF_CHECKED : 0), 1002, L"置顶显示");
-  AppendMenuW(menu, MF_STRING | (g_collapsed ? MF_CHECKED : 0), 1006, g_collapsed ? L"展开面板" : L"折叠为迷你条");
+  AppendMenuW(menu, MF_STRING, 1001, L10(L"立即刷新\tF5", L"Refresh now\tF5"));
+  AppendMenuW(menu, MF_STRING | (g_topmost ? MF_CHECKED : 0), 1002, L10(L"置顶显示", L"Pin on top"));
+  AppendMenuW(menu, MF_STRING | (g_collapsed ? MF_CHECKED : 0), 1006,
+              g_collapsed ? L10(L"展开面板", L"Expand panel") : L10(L"折叠为迷你条", L"Collapse to mini strip"));
   AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-  AppendMenuW(menu, MF_STRING | (g_soundOn ? MF_CHECKED : 0), 1004, L"提示音");
-  AppendMenuW(menu, MF_STRING | (g_dnd ? MF_CHECKED : 0), 1005, L"免打扰");
-  AppendMenuW(menu, MF_STRING | (g_autoStart ? MF_CHECKED : 0), 1007, L"随 Orca 启动");
+  AppendMenuW(menu, MF_STRING | (g_soundOn ? MF_CHECKED : 0), 1004, L10(L"提示音", L"Sound"));
+  AppendMenuW(menu, MF_STRING | (g_dnd ? MF_CHECKED : 0), 1005, L10(L"免打扰", L"Do Not Disturb"));
+  AppendMenuW(menu, MF_STRING | (g_autoStart ? MF_CHECKED : 0), 1007, L10(L"随 Orca 启动", L"Start with Orca"));
   AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-  AppendMenuW(menu, MF_STRING, 1003, L"退出");
+  AppendMenuW(menu, MF_STRING, 1030, g_lang == 1 ? L"切换到中文" : L"Switch to English");
+  AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+  AppendMenuW(menu, MF_STRING, 1003, L10(L"退出", L"Exit"));
   SetForegroundWindow(g_hwnd);
   int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, sx, sy, 0, g_hwnd, nullptr);
   DestroyMenu(menu);
@@ -3954,7 +4002,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
       g_clientH = rc.bottom;
 
       g_placeholderActive = true;
-      g_searchEdit = CreateWindowExW(0, L"EDIT", kPlaceholder,
+      g_searchEdit = CreateWindowExW(0, L"EDIT", placeholderText(),
                                      WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | ES_LEFT, 0, 0, S(100), S(22),
                                      hwnd, (HMENU)(INT_PTR)ID_EDIT, GetModuleHandleW(nullptr), nullptr);
       if (g_searchEdit) {
@@ -4049,7 +4097,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     }
     case WM_COMMAND: {
       int id = LOWORD(wParam), code = HIWORD(wParam);
-      if (id >= 1001 && id <= 1007) {
+      if ((id >= 1001 && id <= 1007) || id == 1030) {
         handleMenuCmd(id);
         return 0;
       }
@@ -4069,7 +4117,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
           g_editFocused = false;
           if (GetWindowTextLengthW(g_searchEdit) == 0) {
             g_placeholderActive = true;
-            SetWindowTextW(g_searchEdit, kPlaceholder);
+            SetWindowTextW(g_searchEdit, placeholderText());
             if (!g_query.empty()) {
               g_query.clear();
               RebuildLayout();
@@ -4484,7 +4532,6 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 // =====================================================================
 
 static const wchar_t* kClassName = L"OrcaFocusPanelWnd";
-static const wchar_t* kWindowTitle = L"Orca 指挥台";
 
 static void enableDpiAwareness() {
   HMODULE u32 = GetModuleHandleW(L"user32.dll");
@@ -4554,7 +4601,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int) {
   SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
   int height = wa.bottom - wa.top;
 
-  HWND hwnd = CreateWindowExW(0, kClassName, kWindowTitle, WS_POPUP | WS_CLIPCHILDREN, wa.left, wa.top, width, height, nullptr,
+  HWND hwnd = CreateWindowExW(0, kClassName, windowTitle(), WS_POPUP | WS_CLIPCHILDREN, wa.left, wa.top, width, height, nullptr,
                               nullptr, hInst, nullptr);
   if (!hwnd) return 1;
   if (hIconBig) SendMessageW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)hIconBig);

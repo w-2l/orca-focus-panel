@@ -19,6 +19,10 @@
 
 namespace orca {
 
+// UI language: 0 = 中文, 1 = English (defined in main.cpp; read state.json / system UI language).
+extern int g_lang;
+inline const wchar_t* L10(const wchar_t* zh, const wchar_t* en) { return g_lang == 1 ? en : zh; }
+
 std::wstring utf8ToWide(const std::string& s);
 std::string wideToUtf8(const std::wstring& s);
 std::wstring trim(const std::wstring& s);
