@@ -1819,15 +1819,34 @@ static void RebuildLayout() {
     if (a.status == L"done" && isTodayLocal(a.closedAt ? a.closedAt : a.updatedAt)) g_todayDone++;
   }
 
-  // Filter by query (global search across all pages)
+  // Filter by query (global search across all pages). Multiple whitespace-separated keywords must
+  // all match (each keyword may match any field).
   std::wstring q = toLower(trim(g_query));
   bool hasQuery = !q.empty();
-  auto matches = [&](std::initializer_list<const std::wstring*> fields) -> bool {
-    if (q.empty()) return true;
-    for (const std::wstring* f : fields) {
-      if (containsCI(*f, q)) return true;
+  std::vector<std::wstring> tokens;
+  if (hasQuery) {
+    size_t i = 0;
+    while (i < q.size()) {
+      while (i < q.size() && iswspace(q[i])) i++;
+      size_t j = i;
+      while (j < q.size() && !iswspace(q[j])) j++;
+      if (j > i) tokens.push_back(q.substr(i, j - i));
+      i = j;
     }
-    return false;
+  }
+  auto matches = [&](std::initializer_list<const std::wstring*> fields) -> bool {
+    if (tokens.empty()) return true;
+    for (const std::wstring& tok : tokens) {
+      bool hit = false;
+      for (const std::wstring* f : fields) {
+        if (containsCI(*f, tok)) {
+          hit = true;
+          break;
+        }
+      }
+      if (!hit) return false;
+    }
+    return true;
   };
 
   std::vector<NeedItem> needs;
@@ -1844,14 +1863,15 @@ static void RebuildLayout() {
   }
   std::vector<TabCard> workTabs;
   for (const auto& c : g_ui.workingTabs) {
-    if (matches({&c.title, &c.body, &c.bot, &c.env, &c.workspaceTitle, &c.agentType})) workTabs.push_back(c);
+    if (matches({&c.title, &c.body, &c.prompt, &c.bot, &c.env, &c.workspaceTitle, &c.agentType})) workTabs.push_back(c);
   }
-  // 已完成：不在工作中（已结束/空闲）且最后活动在近 g_archiveDays 天内的 tab
+  // 已完成：不在工作中（已结束/空闲）且最后活动在近 g_archiveDays 天内的 tab；
+  // 搜索时不受日期范围限制，可以搜到更早的历史会话。
   std::vector<TabCard> doneTabs;
   for (const auto& c : g_ui.doneTabs) {
     if (c.updatedAt <= 0) continue;
-    if (nowVal - c.updatedAt > maxAge) continue;
-    if (matches({&c.title, &c.body, &c.bot, &c.env, &c.workspaceTitle, &c.agentType})) doneTabs.push_back(c);
+    if (!hasQuery && nowVal - c.updatedAt > maxAge) continue;
+    if (matches({&c.title, &c.body, &c.prompt, &c.bot, &c.env, &c.workspaceTitle, &c.agentType})) doneTabs.push_back(c);
   }
   // Wrap card bodies to at most 2 lines once per layout pass.
   {
@@ -1913,13 +1933,6 @@ static void RebuildLayout() {
       }
       any = true;
     }
-    if (!g_archiveVisible.empty()) {
-      push(UiRow::Sec, L"sec:5", 5, (int)g_archiveVisible.size(), S(34));
-      for (int i = 0; i < (int)g_archiveVisible.size(); i++) {
-        push(UiRow::Archive, L"ar:" + g_archiveVisible[(size_t)i].key, i, 0, needH + cardGap);
-      }
-      any = true;
-    }
     if (!g_unreadVisible.empty()) {
       push(UiRow::Sec, L"sec:2", 2, (int)g_unreadVisible.size(), S(34));
       for (int i = 0; i < (int)g_unreadVisible.size(); i++) {
@@ -1940,6 +1953,13 @@ static void RebuildLayout() {
       for (int i = 0; i < (int)g_doneTabsVisible.size(); i++) {
         const TabCard& c = g_doneTabsVisible[(size_t)i];
         push(UiRow::TabCard, L"dc:" + c.key, i, 1, tabCardHeight(c.lines) + S(8));
+      }
+      any = true;
+    }
+    if (!g_archiveVisible.empty()) {
+      push(UiRow::Sec, L"sec:5", 5, (int)g_archiveVisible.size(), S(34));
+      for (int i = 0; i < (int)g_archiveVisible.size(); i++) {
+        push(UiRow::Archive, L"ar:" + g_archiveVisible[(size_t)i].key, i, 0, needH + cardGap);
       }
       any = true;
     }
@@ -3091,6 +3111,8 @@ static void loadPageState() {
 static void clearSearch() {
   g_query.clear();
   g_selectedKey.clear();
+  g_scrollY = 0;
+  g_hoverKey.clear();
   if (g_searchEdit) {
     g_placeholderActive = true;
     SetWindowTextW(g_searchEdit, placeholderText());
@@ -4134,6 +4156,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             }
             if (t != g_query) {
               g_query = t;
+              g_scrollY = 0;
+              g_hoverKey.clear();
+              g_selectedKey.clear();
               RebuildLayout();
               InvalidateRect(hwnd, nullptr, FALSE);
             }
