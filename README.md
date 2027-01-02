@@ -18,7 +18,7 @@ A native C++ Win32 panel docked to the left edge of the screen, showing live Orc
 
 ## Download
 
-[Release v1.0.0](https://github.com/w-2l/orca-focus-panel/releases/tag/v1.0.0) — `OrcaFocusPanel.exe`
+[Release v1.1.0](https://github.com/w-2l/orca-focus-panel/releases/tag/v1.1.0) — `OrcaFocusPanel.exe`
 
 ## Build
 

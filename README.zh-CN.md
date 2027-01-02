@@ -18,7 +18,7 @@
 
 ## 下载
 
-[Release v1.0.0](https://github.com/w-2l/orca-focus-panel/releases/tag/v1.0.0) — `OrcaFocusPanel.exe`
+[Release v1.1.0](https://github.com/w-2l/orca-focus-panel/releases/tag/v1.1.0) — `OrcaFocusPanel.exe`
 
 ## 构建
 
