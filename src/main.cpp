@@ -6,6 +6,8 @@
 #include <shellapi.h>
 #include <objidl.h>
 #include <gdiplus.h>
+#include <winhttp.h>
+#include <bcrypt.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -18,6 +20,9 @@
 #include <vector>
 
 using namespace orca;
+
+// Current app version. Keep in sync with app.rc VERSIONINFO and the GitHub release tag (v1.2.0).
+static const wchar_t* kAppVersion = L"1.2.0";
 
 namespace orca {
 int g_lang = 0;  // 0 = 中文, 1 = English
@@ -165,6 +170,7 @@ static const UINT WM_APP_TOAST = WM_APP + 2;
 static const UINT WM_APP_OPEN_DONE = WM_APP + 3;
 static const UINT WM_APP_APPBAR = WM_APP + 4;
 static const UINT WM_APP_DOCKFIX = WM_APP + 5;
+static const UINT WM_APP_UPDATE = WM_APP + 6;
 static HWND g_hwnd = nullptr;
 
 struct SharedState {
@@ -1254,6 +1260,13 @@ static RECT g_notifyRect{0, 0, 0, 0};
 static RECT g_arcPillRect{0, 0, 0, 0};
 static int g_tickCount = 0;
 
+// Auto-update state (UI thread owns g_updateNextAuto; busy/pending are shared with the update worker).
+static volatile LONG g_updateBusy = 0;
+static volatile LONG g_updateManualPending = 0;
+static ULONGLONG g_updateNextAuto = 0;
+static const ULONGLONG kUpdateFirstDelayMs = 12000;                    // first automatic check ~12s after start
+static const ULONGLONG kUpdateIntervalMs = 6ULL * 3600ULL * 1000ULL;   // then every 6 hours
+
 static HWND g_searchEdit = nullptr;
 static WNDPROC g_oldEditProc = nullptr;
 static bool g_placeholderActive = true;
@@ -1290,6 +1303,7 @@ static const int TIMER_TICK = 1;
 static const int TIMER_RECONCILE = 2;
 static const int TIMER_ORCAWATCH = 3;
 static const int TIMER_ORCAFIT = 4;
+static const int TIMER_UPDATEQUIT = 5;
 static const int ID_EDIT = 101;
 
 static void applyAppBarPos();
@@ -1932,9 +1946,9 @@ static void clampScroll() {
   if (g_scrollY < 0) g_scrollY = 0;
 }
 
-static void showToast(const std::wstring& s) {
+static void showToast(const std::wstring& s, ULONGLONG ms = 2200) {
   g_toast = s;
-  g_toastUntil = GetTickCount64() + 2200;
+  g_toastUntil = GetTickCount64() + ms;
   if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
 }
 
@@ -3982,6 +3996,873 @@ static void toggleAutoStart() {
   logLine(g_autoStart ? L"follow on" : L"follow off");
 }
 
+// =====================================================================
+// Auto-update: GitHub release check (WinHTTP) + CNG SHA-256 + PowerShell replacer
+// =====================================================================
+
+static const wchar_t* kUpdateApiDefault = L"https://api.github.com/repos/w-2l/orca-focus-panel/releases/latest";
+
+// Test-only overrides: used only when the environment variable is set and non-empty.
+static std::wstring envOverride(const wchar_t* name) {
+  wchar_t buf[2048];
+  DWORD n = GetEnvironmentVariableW(name, buf, (DWORD)(sizeof(buf) / sizeof(buf[0])));
+  if (n == 0 || n >= sizeof(buf) / sizeof(buf[0])) return std::wstring();
+  return std::wstring(buf, n);
+}
+
+static std::wstring updateDir() {
+  std::wstring dir = logDir() + L"\\update";
+  CreateDirectoryW(dir.c_str(), nullptr);
+  return dir;
+}
+
+static std::wstring currentExePath() {
+  wchar_t exe[MAX_PATH * 4];
+  DWORD n = GetModuleFileNameW(nullptr, exe, (DWORD)(sizeof(exe) / sizeof(exe[0])));
+  if (n == 0) return std::wstring();
+  if (n >= sizeof(exe) / sizeof(exe[0])) exe[sizeof(exe) / sizeof(exe[0]) - 1] = 0;
+  wchar_t full[MAX_PATH * 4];
+  DWORD m = GetFullPathNameW(exe, (DWORD)(sizeof(full) / sizeof(full[0])), full, nullptr);
+  if (m > 0 && m < sizeof(full) / sizeof(full[0])) return std::wstring(full, m);
+  return std::wstring(exe, n);
+}
+
+static std::wstring exeDirOf(const std::wstring& exe) {
+  size_t p = exe.find_last_of(L"\\/");
+  return p == std::wstring::npos ? std::wstring(L".") : exe.substr(0, p);
+}
+
+static std::wstring updateReasonText(const std::wstring& key, DWORD code) {
+  if (key == L"http") return L"HTTP " + std::to_wstring(code);
+  if (key == L"timeout") return L10(L"请求超时", L"request timed out");
+  if (key == L"net") return std::wstring(L10(L"网络错误", L"network error")) + L" " + std::to_wstring(code);
+  if (key == L"parse") return L10(L"返回数据无效", L"invalid response");
+  if (key == L"no_asset") return L10(L"发布资源缺少安装包", L"release asset missing");
+  if (key == L"bad_size") return L10(L"安装包大小无效", L"invalid asset size");
+  if (key == L"not_writable") return L10(L"安装目录不可写，请手动下载", L"install folder is not writable, download manually");
+  if (key == L"digest_missing") return L10(L"发布资源缺少校验值", L"release asset has no digest");
+  if (key == L"digest_bad") return L10(L"校验值格式无效", L"invalid checksum format");
+  if (key == L"mismatch") return L10(L"文件校验失败", L"checksum mismatch");
+  if (key == L"size_mismatch") return L10(L"下载文件大小不符", L"downloaded size mismatch");
+  if (key == L"bad_exe") return L10(L"下载文件不是有效的程序", L"downloaded file is not a valid executable");
+  if (key == L"io") return L10(L"写入文件失败", L"failed to write file");
+  if (key == L"helper") return L10(L"无法启动替换助手", L"failed to start updater");
+  if (key == L"bad_tag") return L10(L"远端版本号无效", L"invalid remote version");
+  if (key == L"internal") return L10(L"内部错误", L"internal error");
+  return L10(L"未知错误", L"unknown error");
+}
+
+struct UpdateResult {
+  enum Kind { Latest, Found, Ready, Fail } kind = Latest;
+  std::wstring ver;
+  std::wstring reasonKey;
+  DWORD code = 0;
+};
+
+struct UpdateOp {
+  std::wstring apiUrl;
+  std::wstring downloadOverride;
+};
+
+static void postUpdateResult(UpdateResult::Kind kind, const std::wstring& ver, const std::wstring& reasonKey, DWORD code) {
+  UpdateResult* r = new UpdateResult();
+  r->kind = kind;
+  r->ver = ver;
+  r->reasonKey = reasonKey;
+  r->code = code;
+  if (g_hwnd && PostMessageW(g_hwnd, WM_APP_UPDATE, 0, (LPARAM)r)) return;
+  delete r;
+}
+
+// ---- versions ----
+
+static bool parseVersionNums(const std::wstring& in, std::vector<long long>& out) {
+  out.clear();
+  std::wstring s = trim(in);
+  if (!s.empty() && (s[0] == L'v' || s[0] == L'V')) s = s.substr(1);
+  size_t cut = s.find_first_of(L"-+");
+  if (cut != std::wstring::npos) s = s.substr(0, cut);
+  if (s.empty()) return false;
+  size_t i = 0;
+  for (;;) {
+    size_t dot = s.find(L'.', i);
+    std::wstring part = s.substr(i, dot == std::wstring::npos ? std::wstring::npos : dot - i);
+    if (part.empty() || part.size() > 9) return false;
+    long long v = 0;
+    for (wchar_t c : part) {
+      if (c < L'0' || c > L'9') return false;
+      v = v * 10 + (c - L'0');
+    }
+    out.push_back(v);
+    if (dot == std::wstring::npos) break;
+    i = dot + 1;
+  }
+  return !out.empty();
+}
+
+static int compareVersionNums(const std::vector<long long>& a, const std::vector<long long>& b) {
+  size_t n = std::max(a.size(), b.size());
+  for (size_t i = 0; i < n; i++) {
+    long long x = i < a.size() ? a[i] : 0;
+    long long y = i < b.size() ? b[i] : 0;
+    if (x != y) return x < y ? -1 : 1;
+  }
+  return 0;
+}
+
+static std::wstring normalizeVersionTag(const std::wstring& tag) {
+  std::wstring s = trim(tag);
+  if (!s.empty() && (s[0] == L'v' || s[0] == L'V')) s = s.substr(1);
+  return s;
+}
+
+// ---- WinHTTP ----
+
+struct ParsedUrl {
+  bool https = false;
+  std::wstring host;
+  INTERNET_PORT port = 0;
+  std::wstring path;
+};
+
+static bool parseHttpUrl(const std::wstring& url, ParsedUrl& out) {
+  URL_COMPONENTS uc{};
+  uc.dwStructSize = sizeof(uc);
+  wchar_t host[512] = {0};
+  wchar_t path[4096] = {0};
+  wchar_t extra[2048] = {0};
+  uc.lpszHostName = host;
+  uc.dwHostNameLength = (DWORD)(sizeof(host) / sizeof(host[0]));
+  uc.lpszUrlPath = path;
+  uc.dwUrlPathLength = (DWORD)(sizeof(path) / sizeof(path[0]));
+  uc.lpszExtraInfo = extra;
+  uc.dwExtraInfoLength = (DWORD)(sizeof(extra) / sizeof(extra[0]));
+  if (!WinHttpCrackUrl(url.c_str(), (DWORD)url.size(), 0, &uc)) return false;
+  if (uc.nScheme != INTERNET_SCHEME_HTTPS && uc.nScheme != INTERNET_SCHEME_HTTP) return false;
+  out.https = uc.nScheme == INTERNET_SCHEME_HTTPS;
+  out.host.assign(host, uc.dwHostNameLength);
+  out.port = uc.nPort;
+  out.path.assign(path, uc.dwUrlPathLength);
+  out.path.append(extra, uc.dwExtraInfoLength);
+  if (out.path.empty()) out.path = L"/";
+  return !out.host.empty();
+}
+
+struct HttpConn {
+  HINTERNET ses = nullptr, con = nullptr, req = nullptr;
+  ~HttpConn() {
+    if (req) WinHttpCloseHandle(req);
+    if (con) WinHttpCloseHandle(con);
+    if (ses) WinHttpCloseHandle(ses);
+  }
+};
+
+static bool httpOpen(const std::wstring& url, const std::wstring& accept, HttpConn& hc, DWORD& err) {
+  err = 0;
+  ParsedUrl u;
+  if (!parseHttpUrl(url, u)) return false;
+  std::wstring ua = L"OrcaFocusPanel/" + std::wstring(kAppVersion);
+  bool local = (u.host == L"127.0.0.1" || u.host == L"::1" || _wcsicmp(u.host.c_str(), L"localhost") == 0);
+  hc.ses = WinHttpOpen(ua.c_str(), local ? WINHTTP_ACCESS_TYPE_NO_PROXY : WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                       WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+  if (!hc.ses) { err = GetLastError(); return false; }
+  DWORD policy = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
+  WinHttpSetOption(hc.ses, WINHTTP_OPTION_REDIRECT_POLICY, &policy, sizeof(policy));
+  WinHttpSetTimeouts(hc.ses, 8000, 8000, 10000, 15000);
+  hc.con = WinHttpConnect(hc.ses, u.host.c_str(), u.port, 0);
+  if (!hc.con) { err = GetLastError(); return false; }
+  hc.req = WinHttpOpenRequest(hc.con, L"GET", u.path.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+                              u.https ? WINHTTP_FLAG_SECURE : 0);
+  if (!hc.req) { err = GetLastError(); return false; }
+  std::wstring headers = L"User-Agent: OrcaFocusPanel/" + std::wstring(kAppVersion) + L"\r\n";
+  if (!accept.empty()) headers += L"Accept: " + accept + L"\r\n";
+  if (!WinHttpAddRequestHeaders(hc.req, headers.c_str(), (DWORD)-1L, WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE)) {
+    err = GetLastError();
+    return false;
+  }
+  if (!WinHttpSendRequest(hc.req, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0)) {
+    err = GetLastError();
+    return false;
+  }
+  if (!WinHttpReceiveResponse(hc.req, nullptr)) {
+    err = GetLastError();
+    return false;
+  }
+  return true;
+}
+
+static DWORD httpStatus(HINTERNET req) {
+  DWORD st = 0, sz = sizeof(st);
+  if (!WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &st, &sz,
+                           WINHTTP_NO_HEADER_INDEX))
+    return 0;
+  return st;
+}
+
+static bool httpReadAll(HINTERNET req, std::string& out, size_t maxBytes, DWORD& err) {
+  err = 0;
+  ULONGLONG deadline = GetTickCount64() + 30000;
+  char buf[16384];
+  for (;;) {
+    DWORD avail = 0;
+    if (!WinHttpQueryDataAvailable(req, &avail)) { err = GetLastError(); return false; }
+    if (avail == 0) break;
+    if (out.size() + avail > maxBytes) return false;
+    DWORD want = avail < sizeof(buf) ? avail : (DWORD)sizeof(buf);
+    DWORD got = 0;
+    if (!WinHttpReadData(req, buf, want, &got)) { err = GetLastError(); return false; }
+    if (got == 0) break;
+    out.append(buf, got);
+    if (GetTickCount64() > deadline) { err = ERROR_WINHTTP_TIMEOUT; return false; }
+  }
+  return true;
+}
+
+// Downloads into partPath. On non-200 returns true with status set and no file kept; err=0 with ok=false means size overflow.
+static bool httpDownloadToFile(const std::wstring& url, const std::wstring& partPath, long long expectedSize, long long& gotBytes,
+                               DWORD& status, DWORD& err) {
+  gotBytes = 0;
+  status = 0;
+  err = 0;
+  HttpConn hc;
+  if (!httpOpen(url, L"application/octet-stream", hc, err)) return false;
+  status = httpStatus(hc.req);
+  if (status != 200) return true;
+  HANDLE f = CreateFileW(partPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (f == INVALID_HANDLE_VALUE) { err = GetLastError(); return false; }
+  ULONGLONG deadline = GetTickCount64() + 180000;  // overall download cap
+  bool ok = true;
+  char buf[32768];
+  for (;;) {
+    DWORD avail = 0;
+    if (!WinHttpQueryDataAvailable(hc.req, &avail)) { err = GetLastError(); ok = false; break; }
+    if (avail == 0) break;
+    if (expectedSize > 0 && gotBytes + (long long)avail > expectedSize) { err = 0; ok = false; break; }
+    DWORD want = avail < sizeof(buf) ? avail : (DWORD)sizeof(buf);
+    DWORD got = 0;
+    if (!WinHttpReadData(hc.req, buf, want, &got)) { err = GetLastError(); ok = false; break; }
+    if (got == 0) break;
+    DWORD wr = 0;
+    if (!WriteFile(f, buf, got, &wr, nullptr) || wr != got) { err = GetLastError(); ok = false; break; }
+    gotBytes += got;
+    if (GetTickCount64() > deadline) { err = ERROR_WINHTTP_TIMEOUT; ok = false; break; }
+  }
+  CloseHandle(f);
+  return ok;
+}
+
+// ---- file checks ----
+
+static long long fileSizeOf(const std::wstring& path) {
+  WIN32_FILE_ATTRIBUTE_DATA fad{};
+  if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) return -1;
+  ULARGE_INTEGER u;
+  u.LowPart = fad.nFileSizeLow;
+  u.HighPart = fad.nFileSizeHigh;
+  return (long long)u.QuadPart;
+}
+
+static bool looksLikeExecutable(const std::wstring& path, long long size) {
+  if (size < 100 * 1024) return false;
+  HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (h == INVALID_HANDLE_VALUE) return false;
+  unsigned char buf[64];
+  DWORD got = 0;
+  bool ok = false;
+  if (ReadFile(h, buf, sizeof(buf), &got, nullptr) && got == sizeof(buf) && buf[0] == 'M' && buf[1] == 'Z') {
+    DWORD peOff = (DWORD)buf[0x3C] | ((DWORD)buf[0x3D] << 8) | ((DWORD)buf[0x3E] << 16) | ((DWORD)buf[0x3F] << 24);
+    if (peOff >= 0x40 && peOff < 0x10000000 && (long long)peOff + 4 <= size) {
+      LONG hi = 0;
+      DWORD lo = SetFilePointer(h, (LONG)peOff, &hi, FILE_BEGIN);
+      unsigned char sig[4];
+      DWORD g2 = 0;
+      if (lo != INVALID_SET_FILE_POINTER && hi == 0 && ReadFile(h, sig, 4, &g2, nullptr) && g2 == 4 && sig[0] == 'P' &&
+          sig[1] == 'E' && sig[2] == 0 && sig[3] == 0)
+        ok = true;
+    }
+  }
+  CloseHandle(h);
+  return ok;
+}
+
+static bool sha256FileHex(const std::wstring& path, std::wstring& hexOut) {
+  hexOut.clear();
+  BCRYPT_ALG_HANDLE alg = nullptr;
+  if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) != 0) return false;
+  bool ok = false;
+  BCRYPT_HASH_HANDLE hash = nullptr;
+  HANDLE f = INVALID_HANDLE_VALUE;
+  std::vector<unsigned char> obj, digest, buf(65536);
+  do {
+    DWORD objLen = 0, hashLen = 0, cb = 0;
+    if (BCryptGetProperty(alg, BCRYPT_OBJECT_LENGTH, (PUCHAR)&objLen, sizeof(objLen), &cb, 0) != 0) break;
+    if (BCryptGetProperty(alg, BCRYPT_HASH_LENGTH, (PUCHAR)&hashLen, sizeof(hashLen), &cb, 0) != 0) break;
+    if (objLen == 0 || objLen > 4096 || hashLen != 32) break;
+    obj.resize(objLen);
+    digest.resize(hashLen);
+    if (BCryptCreateHash(alg, &hash, obj.data(), objLen, nullptr, 0, 0) != 0) break;
+    f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) break;
+    bool readOk = true;
+    for (;;) {
+      DWORD got = 0;
+      if (!ReadFile(f, buf.data(), (DWORD)buf.size(), &got, nullptr)) { readOk = false; break; }
+      if (got == 0) break;
+      if (BCryptHashData(hash, buf.data(), got, 0) != 0) { readOk = false; break; }
+    }
+    if (!readOk) break;
+    if (BCryptFinishHash(hash, digest.data(), (DWORD)digest.size(), 0) != 0) break;
+    static const wchar_t* hex = L"0123456789abcdef";
+    hexOut.reserve(64);
+    for (unsigned char b : digest) {
+      hexOut.push_back(hex[b >> 4]);
+      hexOut.push_back(hex[b & 0xF]);
+    }
+    ok = true;
+  } while (false);
+  if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+  if (hash) BCryptDestroyHash(hash);
+  BCryptCloseAlgorithmProvider(alg, 0);
+  return ok && hexOut.size() == 64;
+}
+
+// Probes the exe's own folder by creating, renaming and deleting a temp file.
+static bool probeExeDirWritable(const std::wstring& exePath) {
+  std::wstring dir = exeDirOf(exePath);
+  std::wstring base = dir + L"\\.orca-update-probe-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64());
+  std::wstring p1 = base + L".tmp";
+  std::wstring p2 = base + L".tmp2";
+  HANDLE h = CreateFileW(p1.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY, nullptr);
+  if (h == INVALID_HANDLE_VALUE) return false;
+  DWORD wr = 0;
+  bool ok = WriteFile(h, "probe", 5, &wr, nullptr) && wr == 5;
+  CloseHandle(h);
+  if (!ok) {
+    DeleteFileW(p1.c_str());
+    return false;
+  }
+  if (!MoveFileExW(p1.c_str(), p2.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+    DeleteFileW(p1.c_str());
+    return false;
+  }
+  DeleteFileW(p2.c_str());
+  return true;
+}
+
+static bool writeAllBytes(const std::wstring& path, const std::string& data) {
+  HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (h == INVALID_HANDLE_VALUE) return false;
+  DWORD wr = 0;
+  bool ok = WriteFile(h, data.data(), (DWORD)data.size(), &wr, nullptr) && wr == (DWORD)data.size();
+  CloseHandle(h);
+  return ok;
+}
+
+static std::wstring quoteArgW(const std::wstring& a) {
+  if (a.empty()) return L"\"\"";
+  if (a.find_first_of(L" \t\n\v\"") == std::wstring::npos) return a;
+  std::wstring r;
+  r.push_back(L'"');
+  size_t bs = 0;
+  for (wchar_t c : a) {
+    if (c == L'\\') {
+      bs++;
+    } else if (c == L'"') {
+      r.append(bs * 2 + 1, L'\\');
+      r.push_back(L'"');
+      bs = 0;
+    } else {
+      r.append(bs, L'\\');
+      bs = 0;
+      r.push_back(c);
+    }
+  }
+  r.append(bs * 2, L'\\');
+  r.push_back(L'"');
+  return r;
+}
+
+// PowerShell replacer. ASCII only so Windows PowerShell 5.1 reads it without a BOM.
+// Paths / version arrive as args (Unicode-safe). It waits for the panel pid, stops any process
+// running the same exe path (old daemon included), writes the pending-notify marker, swaps the
+// exe with retries, relaunches in the same form (--follow when auto-start was on) and logs to update.log.
+static const char* kUpdateHelperScript = R"PSS(param(
+  [string]$Target = "",
+  [string]$New = "",
+  [int]$PanelPid = 0,
+  [int]$Follow = 0,
+  [string]$Marker = "",
+  [string]$Log = "",
+  [string]$Version = ""
+)
+$ErrorActionPreference = "Continue"
+function Write-Log([string]$m) {
+  if ($Log -eq "") { return }
+  try {
+    $ts = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss.fff")
+    [System.IO.File]::AppendAllText($Log, "[" + $ts + "] " + $m + "`r`n", (New-Object System.Text.UTF8Encoding($false)))
+  } catch {}
+}
+Write-Log ("helper start target=" + $Target + " new=" + $New + " panelPid=" + $PanelPid + " follow=" + $Follow + " version=" + $Version)
+if ($Target -eq "" -or $New -eq "") { Write-Log "helper fail missing args"; exit 2 }
+# a. wait for the old panel process to exit (up to 15s)
+$waited = "none"
+try {
+  $p = Get-Process -Id $PanelPid -ErrorAction SilentlyContinue
+  if ($null -ne $p) {
+    if ($p.WaitForExit(15000)) { $waited = "exit" } else { $waited = "timeout" }
+  } else { $waited = "already" }
+} catch { $waited = "err " + $_.Exception.Message }
+Write-Log ("wait panel " + $waited)
+Start-Sleep -Milliseconds 250
+# b. stop leftover processes running this exact exe path (including any --follow daemon)
+$exeName = [System.IO.Path]::GetFileName($Target)
+$filter = "Name='" + $exeName.Replace("'", "''") + "'"
+for ($round = 1; $round -le 4; $round++) {
+  $found = @()
+  try {
+    $found = @(Get-CimInstance Win32_Process -Filter $filter -ErrorAction SilentlyContinue | Where-Object { $_.ExecutablePath -and ($_.ExecutablePath -ieq $Target) })
+  } catch { Write-Log ("kill enumerate err " + $_.Exception.Message) }
+  if ($found.Count -eq 0) { if ($round -eq 1) { Write-Log "kill residual none" }; break }
+  foreach ($pr in $found) {
+    try { Stop-Process -Id ([int]$pr.ProcessId) -Force -ErrorAction Stop; Write-Log ("kill residual pid=" + $pr.ProcessId + " round=" + $round) }
+    catch { Write-Log ("kill residual fail pid=" + $pr.ProcessId + " " + $_.Exception.Message) }
+  }
+  Start-Sleep -Milliseconds 500
+}
+Start-Sleep -Milliseconds 200
+# c. write the pending-notify marker before replacing
+$markerWritten = $false
+if ($Marker -ne "") {
+  try {
+    $mdir = [System.IO.Path]::GetDirectoryName($Marker)
+    if ($mdir -and (-not (Test-Path -LiteralPath $mdir))) { [void](New-Item -ItemType Directory -Path $mdir -Force) }
+    [System.IO.File]::WriteAllText($Marker, $Version, (New-Object System.Text.UTF8Encoding($false)))
+    $markerWritten = $true
+    Write-Log ("marker written " + $Marker + " version=" + $Version)
+  } catch { Write-Log ("marker write fail " + $_.Exception.Message) }
+}
+# c. swap exe with retries: target -> target.old, new -> target
+$old = $Target + ".old"
+$replaced = $false
+for ($i = 1; $i -le 20; $i++) {
+  $stage = "start"
+  try {
+    if (Test-Path -LiteralPath $old) { Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue }
+    $stage = "move-old"
+    if (Test-Path -LiteralPath $Target) { [System.IO.File]::Move($Target, $old) }
+    $stage = "move-new"
+    [System.IO.File]::Move($New, $Target)
+    $replaced = $true
+    Write-Log ("replace ok attempt=" + $i)
+    break
+  } catch {
+    Write-Log ("replace attempt " + $i + " fail stage=" + $stage + " " + $_.Exception.Message)
+    try { if ((-not (Test-Path -LiteralPath $Target)) -and (Test-Path -LiteralPath $old)) { [System.IO.File]::Move($old, $Target) } } catch {}
+    Start-Sleep -Milliseconds 400
+  }
+}
+if (-not $replaced) {
+  try {
+    if ((-not (Test-Path -LiteralPath $Target)) -and (Test-Path -LiteralPath $old)) { [System.IO.File]::Move($old, $Target); Write-Log "restore old ok" }
+  } catch { Write-Log ("restore old fail " + $_.Exception.Message) }
+  if ($markerWritten) { try { Remove-Item -LiteralPath $Marker -Force -ErrorAction SilentlyContinue; Write-Log "marker removed" } catch {} }
+  try { if (Test-Path -LiteralPath $New) { Remove-Item -LiteralPath $New -Force -ErrorAction SilentlyContinue } } catch {}
+  try { if (Test-Path -LiteralPath ($New + ".part")) { Remove-Item -LiteralPath ($New + ".part") -Force -ErrorAction SilentlyContinue } } catch {}
+  try {
+    if ($Follow -ne 0) { Start-Process -FilePath $Target -ArgumentList "--follow" -WindowStyle Hidden; Write-Log "restart old follow" }
+    else { Start-Process -FilePath $Target -WindowStyle Hidden; Write-Log "restart old" }
+  } catch { Write-Log ("restart old fail " + $_.Exception.Message) }
+  Write-Log "result fail"
+  try { Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue } catch {}
+  exit 1
+}
+# d. launch the new exe in the same startup form (follow daemon when auto-start is on)
+try {
+  if ($Follow -ne 0) { Start-Process -FilePath $Target -ArgumentList "--follow" -WindowStyle Hidden; Write-Log "launch new follow" }
+  else { Start-Process -FilePath $Target -WindowStyle Hidden; Write-Log "launch new" }
+} catch { Write-Log ("launch new fail " + $_.Exception.Message) }
+Start-Sleep -Milliseconds 1500
+$alive = @()
+try {
+  $alive = @(Get-CimInstance Win32_Process -Filter $filter -ErrorAction SilentlyContinue | Where-Object { $_.ExecutablePath -and ($_.ExecutablePath -ieq $Target) })
+} catch {}
+if ($alive.Count -eq 0) {
+  try { Start-Process -FilePath $Target -WindowStyle Hidden; Write-Log "launch retry direct" } catch { Write-Log ("launch retry fail " + $_.Exception.Message) }
+} else { Write-Log ("launch check count=" + $alive.Count) }
+# cleanup old + temp files
+for ($k = 1; $k -le 5; $k++) {
+  if (-not (Test-Path -LiteralPath $old)) { break }
+  try { Remove-Item -LiteralPath $old -Force -ErrorAction Stop; Write-Log "cleanup old ok" } catch { Start-Sleep -Milliseconds 300 }
+}
+try { Remove-Item -LiteralPath $New -Force -ErrorAction SilentlyContinue } catch {}
+try { Remove-Item -LiteralPath ($New + ".part") -Force -ErrorAction SilentlyContinue } catch {}
+Write-Log "result ok"
+try { Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue } catch {}
+exit 0
+)PSS";
+
+static std::wstring powershellPath() {
+  wchar_t sys[MAX_PATH];
+  DWORD n = GetEnvironmentVariableW(L"SystemRoot", sys, MAX_PATH);
+  if (n > 0 && n < MAX_PATH) {
+    std::wstring p = std::wstring(sys) + L"\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+    if (GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) return p;
+  }
+  return L"powershell.exe";
+}
+
+// Background worker: check -> download -> verify, posting progress/results to the UI thread.
+static DWORD WINAPI updateThread(LPVOID param) {
+  UpdateOp* op = (UpdateOp*)param;
+  std::wstring apiUrl = op->apiUrl;
+  std::wstring dlOverride = op->downloadOverride;
+  delete op;
+  logLine(L"update check start url=" + apiUrl);
+
+  // 1. GET releases/latest and parse it.
+  HttpConn hc;
+  DWORD err = 0;
+  if (!httpOpen(apiUrl, L"application/vnd.github+json", hc, err)) {
+    if (err == ERROR_WINHTTP_TIMEOUT) {
+      logLine(L"update check fail reason=timeout");
+      postUpdateResult(UpdateResult::Fail, L"", L"timeout", 12002);
+    } else {
+      logLine(L"update check fail reason=net err=" + std::to_wstring(err));
+      postUpdateResult(UpdateResult::Fail, L"", L"net", err);
+    }
+    return 0;
+  }
+  DWORD status = httpStatus(hc.req);
+  if (status != 200) {
+    logLine(L"update check fail reason=http status=" + std::to_wstring(status));
+    postUpdateResult(UpdateResult::Fail, L"", L"http", status);
+    return 0;
+  }
+  std::string body;
+  if (!httpReadAll(hc.req, body, 1024 * 1024, err)) {
+    if (err == ERROR_WINHTTP_TIMEOUT) {
+      logLine(L"update check fail reason=timeout");
+      postUpdateResult(UpdateResult::Fail, L"", L"timeout", 12002);
+    } else if (err != 0) {
+      logLine(L"update check fail reason=net err=" + std::to_wstring(err));
+      postUpdateResult(UpdateResult::Fail, L"", L"net", err);
+    } else {
+      logLine(L"update check fail reason=parse detail=too_large");
+      postUpdateResult(UpdateResult::Fail, L"", L"parse", 0);
+    }
+    return 0;
+  }
+  JValue j;
+  if (!parseJson(utf8ToWide(body), j) || j.type != JValue::Object) {
+    logLine(L"update check fail reason=parse detail=json");
+    postUpdateResult(UpdateResult::Fail, L"", L"parse", 0);
+    return 0;
+  }
+  bool isDraft = j.getBool(L"draft", false);
+  bool isPre = j.getBool(L"prerelease", false);
+  if (isDraft || isPre) {
+    logLine(L"update check ignored release draft=" + std::to_wstring(isDraft ? 1 : 0) + L" prerelease=" + std::to_wstring(isPre ? 1 : 0));
+    postUpdateResult(UpdateResult::Latest, L"", L"", 0);
+    return 0;
+  }
+  std::wstring tag = j.getStr(L"tag_name");
+  std::wstring remoteVer = normalizeVersionTag(tag);
+  std::vector<long long> rv, cv;
+  if (!parseVersionNums(remoteVer, rv) || !parseVersionNums(kAppVersion, cv)) {
+    logLine(L"update check fail reason=bad_tag tag=" + tag);
+    postUpdateResult(UpdateResult::Fail, L"", L"bad_tag", 0);
+    return 0;
+  }
+  if (compareVersionNums(rv, cv) <= 0) {
+    logLine(L"update check latest current=" + std::wstring(kAppVersion) + L" remote=" + remoteVer);
+    postUpdateResult(UpdateResult::Latest, remoteVer, L"", 0);
+    return 0;
+  }
+
+  // 2. Find the exe asset.
+  const JValue* asset = nullptr;
+  const JValue* assets = j.get(L"assets");
+  if (assets && assets->type == JValue::Array) {
+    for (const auto& a : assets->arr) {
+      if (a.type == JValue::Object && a.getStr(L"name") == L"OrcaFocusPanel.exe") {
+        asset = &a;
+        break;
+      }
+    }
+  }
+  if (!asset) {
+    logLine(L"update check fail reason=no_asset remote=" + remoteVer);
+    postUpdateResult(UpdateResult::Fail, remoteVer, L"no_asset", 0);
+    return 0;
+  }
+  std::wstring dlUrl = asset->getStr(L"browser_download_url");
+  std::wstring digest = trim(asset->getStr(L"digest"));
+  double sizeNum = asset->getNum(L"size", 0);
+  long long expected = (long long)sizeNum;
+  logLine(L"update check available current=" + std::wstring(kAppVersion) + L" remote=" + remoteVer + L" size=" + std::to_wstring(expected));
+  postUpdateResult(UpdateResult::Found, remoteVer, L"", 0);
+  if (dlUrl.empty()) {
+    logLine(L"update download fail reason=no_asset");
+    postUpdateResult(UpdateResult::Fail, remoteVer, L"no_asset", 0);
+    return 0;
+  }
+  if (expected <= 0 || expected > 64LL * 1024 * 1024 || (double)expected != sizeNum) {
+    logLine(L"update download fail reason=bad_size size=" + std::to_wstring(expected));
+    postUpdateResult(UpdateResult::Fail, remoteVer, L"bad_size", 0);
+    return 0;
+  }
+  if (!dlOverride.empty()) dlUrl = dlOverride;
+
+  // 3. The exe folder must be writable before we download anything.
+  std::wstring target = currentExePath();
+  if (target.empty() || !probeExeDirWritable(target)) {
+    logLine(L"update probe writable=0 target=" + target);
+    postUpdateResult(UpdateResult::Fail, remoteVer, L"not_writable", 0);
+    return 0;
+  }
+  logLine(L"update probe writable=1 target=" + target);
+
+  // 4. Download to OrcaFocusPanel.exe.new.part, then verify and rename to .new.
+  std::wstring udir = updateDir();
+  std::wstring newPath = udir + L"\\OrcaFocusPanel.exe.new";
+  std::wstring partPath = newPath + L".part";
+  DeleteFileW(partPath.c_str());
+  logLine(L"update download start url=" + dlUrl + L" expected=" + std::to_wstring(expected));
+  long long gotBytes = 0;
+  DWORD dlStatus = 0, dlErr = 0;
+  bool dlOk = httpDownloadToFile(dlUrl, partPath, expected, gotBytes, dlStatus, dlErr);
+  if (dlStatus != 0 && dlStatus != 200) {
+    DeleteFileW(partPath.c_str());
+    logLine(L"update download fail reason=http status=" + std::to_wstring(dlStatus));
+    postUpdateResult(UpdateResult::Fail, remoteVer, L"http", dlStatus);
+    return 0;
+  }
+  if (!dlOk) {
+    DeleteFileW(partPath.c_str());
+    if (dlErr == ERROR_WINHTTP_TIMEOUT) {
+      logLine(L"update download fail reason=timeout bytes=" + std::to_wstring(gotBytes));
+      postUpdateResult(UpdateResult::Fail, remoteVer, L"timeout", 12002);
+    } else if (dlErr != 0) {
+      logLine(L"update download fail reason=net err=" + std::to_wstring(dlErr) + L" bytes=" + std::to_wstring(gotBytes));
+      postUpdateResult(UpdateResult::Fail, remoteVer, L"net", dlErr);
+    } else {
+      logLine(L"update download fail reason=size_mismatch expected=" + std::to_wstring(expected) + L" got=" + std::to_wstring(gotBytes));
+      postUpdateResult(UpdateResult::Fail, remoteVer, L"size_mismatch", 0);
+    }
+    return 0;
+  }
+  long long fsz = fileSizeOf(partPath);
+  if (gotBytes != expected || fsz != expected) {
+    DeleteFileW(partPath.c_str());
+    logLine(L"update download fail reason=size_mismatch expected=" + std::to_wstring(expected) + L" got=" + std::to_wstring(gotBytes) +
+            L" file=" + std::to_wstring(fsz));
+    postUpdateResult(UpdateResult::Fail, remoteVer, L"size_mismatch", 0);
+    return 0;
+  }
+  logLine(L"update download ok bytes=" + std::to_wstring(gotBytes));
+
+  if (digest.empty()) {
+    DeleteFileW(partPath.c_str());
+    logLine(L"update verify fail reason=digest_missing");
+    postUpdateResult(UpdateResult::Fail, remoteVer, L"digest_missing", 0);
+    return 0;
+  }
+  std::wstring dl = toLower(digest);
+  bool hexOk = dl.rfind(L"sha256:", 0) == 0 && dl.size() == 7 + 64;
+  if (hexOk) {
+    for (size_t i = 7; i < dl.size(); i++) {
+      wchar_t c = dl[i];
+      if (!((c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'f'))) { hexOk = false; break; }
+    }
+  }
+  if (!hexOk) {
+    DeleteFileW(partPath.c_str());
+    logLine(L"update verify fail reason=digest_bad digest=" + digest);
+    postUpdateResult(UpdateResult::Fail, remoteVer, L"digest_bad", 0);
+    return 0;
+  }
+  std::wstring wantHex = dl.substr(7);
+  std::wstring actual;
+  if (!sha256FileHex(partPath, actual)) {
+    DeleteFileW(partPath.c_str());
+    logLine(L"update verify fail reason=hash_error");
+    postUpdateResult(UpdateResult::Fail, remoteVer, L"io", 0);
+    return 0;
+  }
+  if (actual != wantHex) {
+    DeleteFileW(partPath.c_str());
+    logLine(L"update verify fail reason=digest_mismatch expected=" + wantHex + L" actual=" + actual);
+    postUpdateResult(UpdateResult::Fail, remoteVer, L"mismatch", 0);
+    return 0;
+  }
+  logLine(L"update verify ok sha256=" + actual);
+  if (!looksLikeExecutable(partPath, fsz)) {
+    DeleteFileW(partPath.c_str());
+    logLine(L"update verify fail reason=bad_exe size=" + std::to_wstring(fsz));
+    postUpdateResult(UpdateResult::Fail, remoteVer, L"bad_exe", 0);
+    return 0;
+  }
+  DeleteFileW(newPath.c_str());
+  if (!MoveFileExW(partPath.c_str(), newPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    DWORD e = GetLastError();
+    DeleteFileW(partPath.c_str());
+    logLine(L"update download fail reason=rename err=" + std::to_wstring(e));
+    postUpdateResult(UpdateResult::Fail, remoteVer, L"io", 0);
+    return 0;
+  }
+  logLine(L"update ready version=" + remoteVer + L" file=" + newPath + L" size=" + std::to_wstring(fsz) + L" sha256=" + actual);
+  postUpdateResult(UpdateResult::Ready, remoteVer, L"", 0);
+  return 0;
+}
+
+static bool startUpdateThread() {
+  UpdateOp* op = new UpdateOp();
+  std::wstring api = envOverride(L"ORCA_PANEL_UPDATE_API");
+  op->apiUrl = api.empty() ? std::wstring(kUpdateApiDefault) : api;
+  op->downloadOverride = envOverride(L"ORCA_PANEL_UPDATE_URL");
+  HANDLE t = CreateThread(nullptr, 0, updateThread, op, 0, nullptr);
+  if (!t) {
+    delete op;
+    return false;
+  }
+  CloseHandle(t);
+  return true;
+}
+
+static void showUpdateToast(const std::wstring& s, ULONGLONG ms = 2600) {
+  showToast(s, ms);
+  logLine(L"update toast " + s);
+}
+
+// Writes apply-update.ps1 and starts the hidden PowerShell replacer. Follows the panel's own
+// startup form: --follow when "Start with Orca" is on, direct panel otherwise.
+static bool launchUpdateHelper(const std::wstring& ver) {
+  std::wstring udir = updateDir();
+  std::wstring scriptPath = udir + L"\\apply-update.ps1";
+  if (!writeAllBytes(scriptPath, std::string(kUpdateHelperScript))) {
+    logLine(L"update apply fail reason=write_helper");
+    return false;
+  }
+  std::wstring target = currentExePath();
+  if (target.empty()) {
+    logLine(L"update apply fail reason=no_target");
+    return false;
+  }
+  std::wstring newPath = udir + L"\\OrcaFocusPanel.exe.new";
+  std::wstring marker = udir + L"\\pending-notify.txt";
+  std::wstring ulog = udir + L"\\update.log";
+  bool follow = g_autoStart;
+  std::wstring ps = powershellPath();
+  std::wstring cmd = quoteArgW(ps) + L" -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File " +
+                     quoteArgW(scriptPath) + L" -Target " + quoteArgW(target) + L" -New " + quoteArgW(newPath) +
+                     L" -PanelPid " + std::to_wstring(GetCurrentProcessId()) + L" -Follow " + (follow ? L"1" : L"0") +
+                     L" -Marker " + quoteArgW(marker) + L" -Log " + quoteArgW(ulog) + L" -Version " + quoteArgW(ver);
+  std::vector<wchar_t> buf(cmd.begin(), cmd.end());
+  buf.push_back(0);
+  STARTUPINFOW si{};
+  si.cb = sizeof(si);
+  PROCESS_INFORMATION pi{};
+  if (!CreateProcessW(ps.c_str(), buf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+    logLine(L"update apply fail reason=start_helper err=" + std::to_wstring(GetLastError()));
+    return false;
+  }
+  CloseHandle(pi.hThread);
+  CloseHandle(pi.hProcess);
+  logLine(L"update apply helper pid=" + std::to_wstring(pi.dwProcessId) + L" target=" + target + L" new=" + newPath +
+          L" follow=" + (follow ? L"1" : L"0") + L" version=" + ver);
+  return true;
+}
+
+static void updateOpFinished() {
+  InterlockedExchange(&g_updateBusy, 0);
+  InterlockedExchange(&g_updateManualPending, 0);
+  g_updateNextAuto = GetTickCount64() + kUpdateIntervalMs;
+}
+
+static void onUpdateResult(UpdateResult* r) {
+  bool manual = InterlockedCompareExchange(&g_updateManualPending, 0, 0) != 0;
+  switch (r->kind) {
+    case UpdateResult::Latest:
+      updateOpFinished();
+      if (manual) showUpdateToast(L10(L"已是最新版本 v", L"Already on the latest version v") + std::wstring(kAppVersion));
+      break;
+    case UpdateResult::Found:
+      if (manual) showUpdateToast(L10(L"发现新版本 v", L"New version v") + r->ver + L10(L"，正在更新…", L" found, updating…"));
+      break;
+    case UpdateResult::Ready: {
+      updateOpFinished();
+      showUpdateToast(L10(L"发现新版本 v", L"New version v") + r->ver + L10(L"，正在自动更新…", L" found, updating automatically…"), 4000);
+      if (!launchUpdateHelper(r->ver)) {
+        if (manual) showUpdateToast(L10(L"检查更新失败：", L"Update check failed: ") + updateReasonText(L"helper", 0), 3200);
+        break;
+      }
+      if (g_hwnd) SetTimer(g_hwnd, TIMER_UPDATEQUIT, 1300, nullptr);
+      break;
+    }
+    case UpdateResult::Fail:
+      updateOpFinished();
+      if (manual) showUpdateToast(L10(L"检查更新失败：", L"Update check failed: ") + updateReasonText(r->reasonKey, r->code), 3200);
+      break;
+  }
+}
+
+static void manualUpdateCheck() {
+  logLine(L"update manual check");
+  if (InterlockedCompareExchange(&g_updateBusy, 1, 0) == 0) {
+    InterlockedExchange(&g_updateManualPending, 1);
+    if (!startUpdateThread()) {
+      InterlockedExchange(&g_updateBusy, 0);
+      InterlockedExchange(&g_updateManualPending, 0);
+      g_updateNextAuto = GetTickCount64() + kUpdateIntervalMs;
+      logLine(L"update check fail reason=thread");
+      showUpdateToast(L10(L"检查更新失败：", L"Update check failed: ") + updateReasonText(L"internal", 0), 3200);
+    }
+  } else {
+    // Join the running check/download: its result will be reported as a manual result.
+    InterlockedExchange(&g_updateManualPending, 1);
+    logLine(L"update manual joined running check");
+  }
+}
+
+static void updateTick() {
+  if (g_updateNextAuto == 0) return;
+  ULONGLONG now = GetTickCount64();
+  if (now < g_updateNextAuto) return;
+  if (InterlockedCompareExchange(&g_updateBusy, 1, 0) != 0) return;
+  InterlockedExchange(&g_updateManualPending, 0);
+  g_updateNextAuto = now + kUpdateIntervalMs;
+  logLine(L"update auto trigger");
+  if (!startUpdateThread()) {
+    InterlockedExchange(&g_updateBusy, 0);
+    logLine(L"update auto fail reason=thread");
+  }
+}
+
+// First start after a replacement: toast once and consume the marker written by the helper.
+static void showPendingUpdateNotice() {
+  std::wstring marker = updateDir() + L"\\pending-notify.txt";
+  HANDLE h = CreateFileW(marker.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (h == INVALID_HANDLE_VALUE) return;
+  char buf[128];
+  DWORD got = 0;
+  ReadFile(h, buf, sizeof(buf) - 1, &got, nullptr);
+  CloseHandle(h);
+  DeleteFileW(marker.c_str());
+  std::wstring ver = trim(utf8ToWide(std::string(buf, got)));
+  if (!ver.empty() && ver[0] == 0xFEFF) ver = trim(ver.substr(1));
+  std::wstring clean;
+  for (wchar_t c : ver) {
+    if ((c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') || c == L'.' || c == L'-' || c == L'+')
+      clean.push_back(c);
+    if (clean.size() >= 32) break;
+  }
+  if (clean.empty()) clean = kAppVersion;
+  logLine(L"update notify version=" + clean + L" current=" + std::wstring(kAppVersion));
+  showUpdateToast(L10(L"已更新到 v", L"Updated to v") + clean, 5000);
+}
+
 static const int kArchivePresets[4] = {3, 7, 14, 30};
 static const int kArchiveCmdBase = 1020;
 
@@ -4040,6 +4921,7 @@ static void handleMenuCmd(int cmd) {
     case 1006: toggleCollapsed(); break;
     case 1007: toggleAutoStart(); break;
     case 1030: toggleLanguage(); break;
+    case 1031: manualUpdateCheck(); break;
     default: break;
   }
 }
@@ -4322,6 +5204,8 @@ static void showContextMenu(int sx, int sy) {
   AppendMenuW(menu, MF_STRING | (g_dnd ? MF_CHECKED : 0), 1005, L10(L"免打扰", L"Do Not Disturb"));
   AppendMenuW(menu, MF_STRING | (g_autoStart ? MF_CHECKED : 0), 1007, L10(L"随 Orca 启动", L"Start with Orca"));
   AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+  std::wstring updateLabel = L10(L"检查更新", L"Check for updates") + std::wstring(L" (v") + kAppVersion + L")";
+  AppendMenuW(menu, MF_STRING, 1031, updateLabel.c_str());
   AppendMenuW(menu, MF_STRING, 1030, g_lang == 1 ? L"切换到中文" : L"Switch to English");
   AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
   AppendMenuW(menu, MF_STRING, 1003, L10(L"退出", L"Exit"));
@@ -4392,6 +5276,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
       SetTimer(hwnd, TIMER_TICK, 1000, nullptr);
       SetTimer(hwnd, TIMER_ORCAWATCH, 1000, nullptr);
       SetTimer(hwnd, TIMER_ORCAFIT, 250, nullptr);
+      g_updateNextAuto = GetTickCount64() + kUpdateFirstDelayMs;
       HANDLE t1 = CreateThread(nullptr, 0, fastPollThread, nullptr, 0, nullptr);
       if (t1) CloseHandle(t1);
       HANDLE t2 = CreateThread(nullptr, 0, slowPollThread, nullptr, 0, nullptr);
@@ -4462,6 +5347,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     case WM_APP_OPEN_DONE:
       scheduleReconcile();
       return 0;
+    case WM_APP_UPDATE: {
+      UpdateResult* r = (UpdateResult*)lParam;
+      if (r) {
+        onUpdateResult(r);
+        delete r;
+      }
+      return 0;
+    }
     case WM_CTLCOLOREDIT: {
       HDC dc = (HDC)wParam;
       SetTextColor(dc, g_placeholderActive ? g_th.dim : g_th.text);
@@ -4470,7 +5363,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     }
     case WM_COMMAND: {
       int id = LOWORD(wParam), code = HIWORD(wParam);
-      if ((id >= 1001 && id <= 1007) || id == 1030) {
+      if ((id >= 1001 && id <= 1007) || id == 1030 || id == 1031) {
         handleMenuCmd(id);
         return 0;
       }
@@ -4836,6 +5729,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         wakeAll();
         return 0;
       }
+      if (wParam == TIMER_UPDATEQUIT) {
+        KillTimer(hwnd, TIMER_UPDATEQUIT);
+        DestroyWindow(hwnd);
+        return 0;
+      }
       if (wParam == TIMER_TICK) {
         bool need = false;
         if (!g_toast.empty() && GetTickCount64() >= g_toastUntil) {
@@ -4870,6 +5768,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
           if (st != g_appStamp) reloadAppearance();
         }
         if (g_tickCount % 20 == 0) need = true;
+        updateTick();
         if (need) InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
       }
@@ -4895,6 +5794,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
       KillTimer(hwnd, TIMER_TICK);
       KillTimer(hwnd, TIMER_RECONCILE);
       KillTimer(hwnd, TIMER_ORCAWATCH);
+      KillTimer(hwnd, TIMER_UPDATEQUIT);
       removeAppBar();
       g_hwnd = nullptr;
       AcquireSRWLockExclusive(&g_wakeLock);
@@ -4991,6 +5891,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int) {
   SetWindowPos(hwnd, HWND_TOPMOST, wa.left, wa.top, width, height, SWP_SHOWWINDOW | SWP_NOACTIVATE);
   applyAppBarPos();
   UpdateWindow(hwnd);
+  showPendingUpdateNotice();
 
   MSG msg;
   while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
