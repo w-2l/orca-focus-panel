@@ -1209,6 +1209,7 @@ static std::vector<TabCard> g_doneTabsVisible;   // finished tab cards (age- and
 static int g_workSeg = 0;                        // 工作中 page capsule: 0 = 工作中, 1 = 已完成
 static int g_archiveDays = 7;                    // 已完成 range: finished tabs active within N days
 static int g_countNeeds = 0, g_countUnread = 0, g_countWorking = 0, g_countBots = 0, g_countArchive = 0, g_countPending = 0;
+static int g_countArchiveTotal = 0;  // done + canceled total (unfiltered; used for empty-state wording)
 static int g_countDoneTabs = 0;
 static int g_todayDone = 0;
 static int g_contentH = 0, g_maxScroll = 0, g_scrollY = 0;
@@ -2026,22 +2027,40 @@ static void RebuildLayout() {
     });
   }
 
-  int pendingPlanned = 0, pendingInProgress = 0, pendingWaiting = 0, archDone = 0, archCanceled = 0;
+  int archDone = 0, archCanceled = 0;
   for (const auto& a : g_ui.archive) {
-    if (a.status == L"planned") pendingPlanned++;
-    else if (a.status == L"in_progress") pendingInProgress++;
-    else if (a.status == L"waiting") pendingWaiting++;
-    else if (a.status == L"done") archDone++;
+    if (a.status == L"done") archDone++;
     else if (a.status == L"canceled") archCanceled++;
   }
   g_countNeeds = (int)needsAll.size();  // tab badge / overview tile / notifications: needs-you only
   g_countUnread = (int)unreadAll.size();
   g_countWorking = (int)g_ui.workingTabs.size();
   g_countBots = (int)botsAll.size();
-  g_countPending = pendingPlanned + pendingInProgress + pendingWaiting + (int)needsYou.size();
-  g_countArchive = archDone + archCanceled;
   long long nowVal = nowMs();
   long long maxAge = (long long)g_archiveDays * 86400000LL;
+  // Capsule counts on the needs page track the list that the currently selected chip (and, for
+  // archived, the 近 N 天 range) would show; each segment keeps its own chip selection.
+  g_countPending = 0;
+  if (g_pendingFilter == 3) {
+    g_countPending = (int)needsYou.size();
+  } else {
+    const std::wstring want = kPendingStatusByChip[g_pendingFilter];
+    for (const auto& a : g_ui.archive) {
+      if (a.status == want) g_countPending++;
+    }
+  }
+  g_countArchive = 0;
+  {
+    const std::wstring want = kArchiveStatusByChip[g_archiveFilter];
+    for (const auto& a : g_ui.archive) {
+      if (a.status != L"done" && a.status != L"canceled") continue;
+      if (!want.empty() && a.status != want) continue;
+      long long t = a.closedAt > 0 ? a.closedAt : a.updatedAt;
+      if (t > 0 && nowVal - t > maxAge) continue;
+      g_countArchive++;
+    }
+  }
+  g_countArchiveTotal = archDone + archCanceled;
   g_countDoneTabs = 0;
   for (const auto& c : g_ui.doneTabs) {
     if (c.updatedAt <= 0) continue;
@@ -2301,7 +2320,7 @@ static void RebuildLayout() {
         }
       } else {
         if (!g_ui.archiveLoaded) push(UiRow::Quiet, L"q:arch-loading", -1, 7, S(34));
-        else if (g_countArchive == 0) push(UiRow::EmptyState, L"empty:5", -1, 5, S(180));
+        else if (g_countArchiveTotal == 0) push(UiRow::EmptyState, L"empty:5", -1, 5, S(180));
         else push(UiRow::EmptyState, L"empty:6", -1, 6, S(180));
       }
     }
