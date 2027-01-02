@@ -1219,8 +1219,7 @@ static int g_page = PAGE_OVERVIEW;
 static int g_overviewExpanded = 0;  // bitmask of overview sections expanded inline (in-memory only)
 static int overviewSectionBit(int section) { return (section >= 1 && section <= 4) ? (1 << (section - 1)) : 0; }
 static bool overviewSectionExpanded(int section) { return (g_overviewExpanded & overviewSectionBit(section)) != 0; }
-static int g_needsSeg = 0;       // 0 = 待处理, 1 = 已归档
-static int g_pendingFilter = 3;  // 0 planned, 1 in_progress, 2 waiting, 3 needs_you (default)
+static int g_needsSeg = 0;       // 0 = 待处理 (four status sections), 1 = 已归档
 static int g_archiveFilter = 0;  // 0 all, 1 done, 2 canceled
 static std::vector<std::pair<int, int>> g_chipRanges;
 static bool g_collapsed = false;
@@ -1750,20 +1749,15 @@ static int segAt(int x, const Metrics& m) {
   return x < mid ? 0 : 1;
 }
 
-static const wchar_t* pendingChipLabel(int i) {
-  static const wchar_t* zh[4] = {L"已计划", L"进行中", L"等待中", L"需要你"};
-  static const wchar_t* en[4] = {L"Planned", L"Active", L"Waiting", L"Needs"};
-  return g_lang == 1 ? en[i] : zh[i];
-}
 static const wchar_t* archiveChipLabel(int i) {
   static const wchar_t* zh[3] = {L"全部", L"已完成", L"已取消"};
   static const wchar_t* en[3] = {L"All", L"Done", L"Cancelled"};
   return g_lang == 1 ? en[i] : zh[i];
 }
-static int chipCount() { return g_needsSeg == 0 ? 4 : 3; }
-static const wchar_t* chipLabel(int i) { return g_needsSeg == 0 ? pendingChipLabel(i) : archiveChipLabel(i); }
-static const wchar_t* kPendingStatusByChip[4] = {L"planned", L"in_progress", L"waiting", L"needs_you"};
+static const wchar_t* chipLabel(int i) { return archiveChipLabel(i); }
 static const wchar_t* kArchiveStatusByChip[3] = {L"", L"done", L"canceled"};
+// 待处理 segment sections, top to bottom: 需要你 → 进行中 → 已计划 → 等待中.
+static const wchar_t* kPendingSectionStatus[4] = {L"needs_you", L"in_progress", L"planned", L"waiting"};
 
 static std::wstring archiveRangeText() {
   return g_lang == 1 ? (L"Last " + std::to_wstring(g_archiveDays) + L" days")
@@ -1776,12 +1770,11 @@ static int archiveRangePillW(HDC dc) {
 
 static void rebuildChipRanges(const Metrics& m) {
   g_chipRanges.clear();
+  if (g_needsSeg != 1) return;  // chips exist only on the 已归档 segment
   HDC dc = g_hwnd ? GetDC(g_hwnd) : nullptr;
   int x = m.pad;
-  int right = m.W - m.pad;
-  if (g_needsSeg == 1) right -= archiveRangePillW(dc) + S(6);  // leave room for the range pill
-  int n = chipCount();
-  for (int i = 0; i < n; i++) {
+  int right = m.W - m.pad - archiveRangePillW(dc) - S(6);  // leave room for the range pill
+  for (int i = 0; i < 3; i++) {
     int tw = (dc && g_fMeta) ? textW(dc, chipLabel(i), g_fMeta) : S(22);
     int w = tw + S(10);
     if (x + w > right) w = std::max(0, right - x);
@@ -2038,17 +2031,15 @@ static void RebuildLayout() {
   g_countBots = (int)botsAll.size();
   long long nowVal = nowMs();
   long long maxAge = (long long)g_archiveDays * 86400000LL;
-  // Capsule counts on the needs page track the list that the currently selected chip (and, for
-  // archived, the 近 N 天 range) would show; each segment keeps its own chip selection.
-  g_countPending = 0;
-  if (g_pendingFilter == 3) {
-    g_countPending = (int)needsYou.size();
-  } else {
-    const std::wstring want = kPendingStatusByChip[g_pendingFilter];
-    for (const auto& a : g_ui.archive) {
-      if (a.status == want) g_countPending++;
-    }
+  // Capsule counts on the needs page: 待处理 = total of the four pending statuses; 已归档 = list
+  // size for the currently selected archived chip with the 近 N 天 range applied.
+  int pendingInProgress = 0, pendingPlanned = 0, pendingWaiting = 0;
+  for (const auto& a : g_ui.archive) {
+    if (a.status == L"in_progress") pendingInProgress++;
+    else if (a.status == L"planned") pendingPlanned++;
+    else if (a.status == L"waiting") pendingWaiting++;
   }
+  g_countPending = (int)needsYou.size() + pendingInProgress + pendingPlanned + pendingWaiting;
   g_countArchive = 0;
   {
     const std::wstring want = kArchiveStatusByChip[g_archiveFilter];
@@ -2156,16 +2147,17 @@ static void RebuildLayout() {
     });
   } else if (g_page == PAGE_NEEDS) {
     if (g_needsSeg == 0) {
-      if (g_pendingFilter == 3) {
-        archive = needsYou;
-      } else {
-        const std::wstring want = kPendingStatusByChip[g_pendingFilter];
+      // 待处理: four status sections, in fixed order 需要你 → 进行中 → 已计划 → 等待中.
+      archive = needsYou;
+      for (int s = 1; s < 4; s++) {
+        std::vector<ArchiveItem> group;
         for (const auto& a : g_ui.archive) {
-          if (a.status == want) archive.push_back(a);
+          if (a.status == kPendingSectionStatus[s]) group.push_back(a);
         }
-        std::sort(archive.begin(), archive.end(), [](const ArchiveItem& a, const ArchiveItem& b) {
+        std::sort(group.begin(), group.end(), [](const ArchiveItem& a, const ArchiveItem& b) {
           return a.updatedAt > b.updatedAt;
         });
+        for (auto& a : group) archive.push_back(std::move(a));
       }
     } else {
       const std::wstring want = kArchiveStatusByChip[g_archiveFilter];
@@ -2304,21 +2296,27 @@ static void RebuildLayout() {
     else pushMore(4, g_botsVisible.size());
   } else if (g_page == PAGE_NEEDS) {
     push(UiRow::Seg, L"seg", g_needsSeg, 0, S(30) + S(10));
-    push(UiRow::Chips, L"chips", g_needsSeg == 0 ? g_pendingFilter : g_archiveFilter, 0, S(30) + S(8));
-    for (int i = 0; i < (int)g_archiveVisible.size(); i++) {
-      push(UiRow::Archive, L"ar:" + g_archiveVisible[(size_t)i].key, i, 0, needH + cardGap);
-    }
-    if (g_archiveVisible.empty()) {
-      if (g_needsSeg == 0) {
-        if (g_pendingFilter == 3) {
-          push(UiRow::EmptyState, L"empty:1", -1, 1, S(180));
-        } else if (!g_ui.archiveLoaded) {
-          push(UiRow::Quiet, L"q:arch-loading", -1, 7, S(34));
-        } else {
-          int sub = g_pendingFilter == 0 ? 10 : (g_pendingFilter == 1 ? 11 : 12);
-          push(UiRow::EmptyState, L"empty:" + std::to_wstring(sub), -1, sub, S(180));
+    if (g_needsSeg == 0) {
+      // g_archiveVisible is grouped in section order (needs_you, in_progress, planned, waiting).
+      size_t base = 0;
+      for (int s = 0; s < 4; s++) {
+        int cnt = 0;
+        for (const auto& a : g_archiveVisible) {
+          if (a.status == kPendingSectionStatus[s]) cnt++;
         }
-      } else {
+        push(UiRow::Sec, L"sec:p" + std::to_wstring(s), 7 + s, cnt, S(34));
+        for (int k = 0; k < cnt; k++) {
+          int idx = (int)base + k;
+          push(UiRow::Archive, L"ar:" + g_archiveVisible[(size_t)idx].key, idx, 0, needH + cardGap);
+        }
+        base += (size_t)cnt;
+      }
+    } else {
+      push(UiRow::Chips, L"chips", g_archiveFilter, 0, S(30) + S(8));
+      for (int i = 0; i < (int)g_archiveVisible.size(); i++) {
+        push(UiRow::Archive, L"ar:" + g_archiveVisible[(size_t)i].key, i, 0, needH + cardGap);
+      }
+      if (g_archiveVisible.empty()) {
         if (!g_ui.archiveLoaded) push(UiRow::Quiet, L"q:arch-loading", -1, 7, S(34));
         else if (g_countArchiveTotal == 0) push(UiRow::EmptyState, L"empty:5", -1, 5, S(180));
         else push(UiRow::EmptyState, L"empty:6", -1, 6, S(180));
@@ -2544,6 +2542,11 @@ static void paintTabCard(HDC dc, const UiRow& r, int y, const Metrics& m) {
   drawText(dc, foot, rf, g_fMeta, g_th.dim, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
 }
 
+static std::wstring numberedTitle(const std::wstring& number, const std::wstring& title) {
+  if (number.empty()) return title;
+  return L"#" + number + L" " + title;
+}
+
 static void paintRow(HDC dc, const UiRow& r, int y, const Metrics& m) {
   int W = m.W;
   switch (r.kind) {
@@ -2566,6 +2569,17 @@ static void paintRow(HDC dc, const UiRow& r, int y, const Metrics& m) {
         case 3: label = L10(L"工作中 · ", L"Working · ") + std::to_wstring(r.sub); break;
         case 5: label = L10(L"已归档 · ", L"Archived · ") + std::to_wstring(r.sub); break;
         case 6: label = L10(L"条目 · ", L"Items · ") + std::to_wstring(r.sub); break;
+        case 7: case 8: case 9: case 10: {
+          std::wstring base;
+          switch (r.index) {
+            case 7: base = L10(L"需要你", L"Needs you"); break;
+            case 8: base = L10(L"进行中", L"In progress"); break;
+            case 9: base = L10(L"已计划", L"Planned"); break;
+            default: base = L10(L"等待中", L"Waiting"); break;
+          }
+          label = base + L" (" + std::to_wstring(r.sub) + L")";
+          break;
+        }
         default: label = L"Bots · " + std::to_wstring(r.sub); break;
       }
       RECT tr{m.pad + S(2), y + S(6), W - m.pad, y + S(30)};
@@ -2598,13 +2612,12 @@ static void paintRow(HDC dc, const UiRow& r, int y, const Metrics& m) {
       drawDot(dc, card.left + S(15), card.top + S(16), S(4), dotc);
 
       RECT rt{card.left + S(26), card.top + S(6), card.right - S(12), card.top + S(26)};
-      drawText(dc, it.title, rt, g_fItemTitle, g_th.text, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
+      drawText(dc, numberedTitle(it.number, it.title), rt, g_fItemTitle, g_th.text, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
       RECT rq{card.left + S(26), card.top + S(25), card.right - S(12), card.top + S(43)};
       drawText(dc, it.question, rq, g_fItemSub, g_th.muted, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
 
       std::wstring meta = (it.bot.empty() ? L10(L"工作区", L"Workspace") : it.bot) + L" · " + envLabel(it.env);
-      if (!it.number.empty()) meta += L" · #" + it.number;
-      else if (it.isAgent) meta += it.state == L"blocked" ? L10(L" · 卡住了", L" · blocked") : L10(L" · 等你回应", L" · waiting for you");
+      if (it.isAgent) meta += it.state == L"blocked" ? L10(L" · 卡住了", L" · blocked") : L10(L" · 等你回应", L" · waiting for you");
       std::wstring ago = formatAgo(it.updatedAt);
       RECT rm{card.left + S(26), card.top + S(42), card.right - S(12), card.top + S(58)};
       if (!ago.empty()) {
@@ -2651,8 +2664,8 @@ static void paintRow(HDC dc, const UiRow& r, int y, const Metrics& m) {
         drawGlyph(dc, L"\uE70D", pgx, hv ? g_th.text : g_th.muted);
         g_arcPillRect = pill;
       }
-      int activeIdx = g_needsSeg == 0 ? g_pendingFilter : g_archiveFilter;
-      int n = chipCount();
+      int activeIdx = g_archiveFilter;
+      int n = 3;
       for (int i = 0; i < (int)g_chipRanges.size() && i < n; i++) {
         RECT cr{g_chipRanges[(size_t)i].first, y + S(3), g_chipRanges[(size_t)i].second, y + S(27)};
         bool active = (activeIdx == i);
@@ -2686,14 +2699,13 @@ static void paintRow(HDC dc, const UiRow& r, int y, const Metrics& m) {
       drawText(dc, badge, br, g_fBadge, bc, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_END_ELLIPSIS);
 
       RECT rt{card.left + S(26), card.top + S(6), br.left - S(6), card.top + S(26)};
-      drawText(dc, it.title, rt, g_fItemTitle, g_th.text, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
+      drawText(dc, numberedTitle(it.number, it.title), rt, g_fItemTitle, g_th.text, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
       std::wstring sub = !it.closeNote.empty() ? it.closeNote : it.question;
       RECT rs{card.left + S(26), card.top + S(25), card.right - S(12), card.top + S(43)};
       drawText(dc, sub, rs, g_fItemSub, g_th.muted, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
 
       std::wstring meta = (it.bot.empty() ? L10(L"工作区", L"Workspace") : it.bot) + L" · " + envLabel(it.env);
-      if (!it.number.empty()) meta += L" · #" + it.number;
-      else if (it.isAgent) meta += it.agentState == L"blocked" ? L10(L" · 卡住了", L" · blocked") : L10(L" · 等你回应", L" · waiting for you");
+      if (it.isAgent) meta += it.agentState == L"blocked" ? L10(L" · 卡住了", L" · blocked") : L10(L" · 等你回应", L" · waiting for you");
       std::wstring ago = formatAgo(it.status == L"done" || it.status == L"canceled" ? (it.closedAt ? it.closedAt : it.updatedAt) : it.updatedAt);
       RECT rm{card.left + S(26), card.top + S(42), card.right - S(12), card.top + S(58)};
       if (!ago.empty()) {
@@ -2855,9 +2867,6 @@ static void paintRow(HDC dc, const UiRow& r, int y, const Metrics& m) {
           case 3: title = L10(L"现在没有正在工作的 Agent", L"No agents working right now"); hint = L10(L"Agent 开始工作后，可从卡片直接跳到对应标签页", L"Once an agent starts working, click its card to jump to the tab"); break;
           case 5: title = L10(L"已归档还是空的", L"No archived items yet"); hint = L10(L"Bot 的已完成、已取消条目会归档到这里", L"Done and cancelled items from Bots will be archived here"); break;
           case 6: title = L10(L"没有符合条件的已归档条目", L"No archived items match"); hint = L10(L"换个状态或时间范围试试", L"Try another status or time range"); break;
-          case 10: title = L10(L"没有已计划的条目", L"No planned items"); hint = L10(L"Bot 计划中的条目会出现在这里", L"Items a Bot plans show up here"); break;
-          case 11: title = L10(L"没有进行中的条目", L"No items in progress"); hint = L10(L"Bot 正在处理的条目会出现在这里", L"Items a Bot is working on show up here"); break;
-          case 12: title = L10(L"没有等待中的条目", L"No waiting items"); hint = L10(L"等待回复的条目会出现在这里", L"Items waiting on someone show up here"); break;
           case 8: title = L10(L"还没有已完成的会话", L"No finished sessions yet"); hint = L10(L"Agent 结束工作后会出现在这里", L"Sessions appear here after their agent finishes"); break;
           case 9:
             title = g_lang == 1 ? (L"No finished sessions in the last " + std::to_wstring(g_archiveDays) + L" days")
@@ -3704,16 +3713,14 @@ static void handleRowClick(const UiRow& r, int x, int y, const Metrics& m) {
     }
     case UiRow::Chips: {
       int ci = chipAt(x);
-      if (ci < 0) return;
-      int& cur = (g_needsSeg == 0) ? g_pendingFilter : g_archiveFilter;
-      if (ci == cur) return;
-      cur = ci;
+      if (ci < 0 || ci == g_archiveFilter) return;
+      g_archiveFilter = ci;
       g_scrollY = 0;
       g_hoverKey.clear();
       g_selectedKey.clear();
       RebuildLayout();
       InvalidateRect(g_hwnd, nullptr, FALSE);
-      logLine(L"needs chip " + std::to_wstring(g_needsSeg) + L":" + std::to_wstring(ci));
+      logLine(L"needs chip " + std::to_wstring(ci));
       break;
     }
     case UiRow::Unread: {
@@ -4564,7 +4571,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
           int si = segAt(x, m);
           if (si >= 0) nk = L"seg:" + std::to_wstring(si);
         } else if (r.kind == UiRow::Chips) {
-          if (g_needsSeg == 1 && ptIn(g_arcPillRect, x, y)) nk = L"arcrange";
+          if (ptIn(g_arcPillRect, x, y)) nk = L"arcrange";
           else {
             int ci = chipAt(x);
             if (ci >= 0) nk = L"chip:" + std::to_wstring(ci);
@@ -4621,10 +4628,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         int target = g_notifyTargetPage;
         bool openUnread = g_notifyOpenUnread;
         dismissNotify();
-        if (target == PAGE_NEEDS) {
-          g_needsSeg = 0;
-          g_pendingFilter = 3;  // land on the needs_you chip
-        }
+        if (target == PAGE_NEEDS) g_needsSeg = 0;
         if (openUnread) openOverviewUnread();
         else if (target >= 0 && target < PAGE_COUNT) switchPage(target);
         RebuildLayout();
