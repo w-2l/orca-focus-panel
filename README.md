@@ -19,7 +19,7 @@ Native C++ Win32 panel docked to the left screen edge, showing live Orca activit
 
 ## Download
 
-[Release v1.1.0](https://github.com/w-2l/orca-focus-panel/releases/tag/v1.1.0) — `OrcaFocusPanel.exe`
+[Release v1.2.0](https://github.com/w-2l/orca-focus-panel/releases/tag/v1.2.0) — `OrcaFocusPanel.exe`
 
 ## Build
 
