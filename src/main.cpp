@@ -85,13 +85,15 @@ struct UnreadRow {
   std::wstring botId;
   std::wstring bot;
   std::wstring env;
-  std::wstring displayName;
+  std::wstring title;          // card title: hit agent's title, else workspace name
+  std::wstring workspaceName;  // workspace display name (search, logs, notifications)
   std::wstring repo;
   std::wstring preview;
   std::wstring status;
   std::wstring worktreeId;
   std::wstring workspaceKind;
   std::wstring sessionId;
+  std::wstring pickBasis;      // diagnostic: which rule picked the agent
   long long lastActivityAt = 0;
 };
 
@@ -100,13 +102,22 @@ struct BotBase {
   bool paused = false, self = false;
 };
 
+struct PsActivity {
+  bool hasListed = false, listed = false;
+  bool hasUnread = false, unread = false;
+  bool hasClearable = false, clearable = false;
+  std::wstring status, title;
+  long long sortAt = 0;
+};
+
 struct PsAgent {
   std::wstring state;
   long long updatedAt = 0;
   long long stateStartedAt = 0;
-  std::wstring taskTitle, prompt, lastAssistantMessage, paneKey;
+  std::wstring taskTitle, prompt, lastAssistantMessage, botLatestRequestText, paneKey;
   std::wstring orcaSessionId, agentType, conversationName, displayName;
   std::wstring outcome;  // mainAgent.outcome for finished agents: success | cancellation | failure
+  PsActivity activity;
 };
 
 struct PsRow {
@@ -305,12 +316,30 @@ static bool parseWorktreesJson(const std::wstring& out, const std::wstring& env,
         a.taskTitle = ja.getStr(L"taskTitle");
         a.prompt = ja.getStr(L"prompt");
         a.lastAssistantMessage = ja.getStr(L"lastAssistantMessage");
+        if (const JValue* br = ja.get(L"botLatestRequest")) a.botLatestRequestText = br->getStr(L"text");
         a.paneKey = ja.getStr(L"paneKey");
         a.orcaSessionId = ja.getStr(L"orcaSessionId");
         a.agentType = ja.getStr(L"agentType");
         a.conversationName = ja.getStr(L"conversationName");
         a.displayName = ja.getStr(L"displayName");
         if (const JValue* ma = ja.get(L"mainAgent")) a.outcome = ma->getStr(L"outcome");
+        if (const JValue* ac = ja.get(L"activity"); ac && ac->type == JValue::Object) {
+          if (const JValue* v = ac->get(L"listed"); v && v->type == JValue::Bool) {
+            a.activity.hasListed = true;
+            a.activity.listed = v->b;
+          }
+          if (const JValue* v = ac->get(L"unread"); v && v->type == JValue::Bool) {
+            a.activity.hasUnread = true;
+            a.activity.unread = v->b;
+          }
+          if (const JValue* v = ac->get(L"clearable"); v && v->type == JValue::Bool) {
+            a.activity.hasClearable = true;
+            a.activity.clearable = v->b;
+          }
+          a.activity.status = ac->getStr(L"status");
+          a.activity.title = ac->getStr(L"title");
+          a.activity.sortAt = (long long)ac->getNum(L"sortAt", 0);
+        }
         w.agents.push_back(std::move(a));
       }
     }
@@ -456,6 +485,100 @@ static std::wstring cleanBody(const std::wstring& raw) {
 }
 
 static long long nowMs() { return nowEpochMs(); }
+
+// ---- Unread attribution: which agent session inside a workspace owns the unread state ----
+
+static std::wstring stripSpacesLower(const std::wstring& s) {
+  std::wstring out;
+  out.reserve(s.size());
+  for (wchar_t c : s) {
+    if (c == L' ' || c == L'\t' || c == L'\n' || c == L'\r' || c == L'\f' || c == L'\v' || c == 0x3000 ||
+        c == 0x00A0)
+      continue;
+    out.push_back(c);
+  }
+  return toLower(out);
+}
+
+// Whitespace-insensitive prefix match (either direction) between a preview and an agent text field.
+static bool previewMatches(const std::wstring& preview, const std::wstring& field) {
+  std::wstring p = stripSpacesLower(preview);
+  std::wstring f = stripSpacesLower(field);
+  if (p.empty() || f.empty()) return false;
+  if (f.size() >= p.size()) return f.compare(0, p.size(), p) == 0;
+  return p.compare(0, f.size(), f) == 0;
+}
+
+struct UnreadPick {
+  const PsAgent* agent = nullptr;
+  std::wstring basis;
+};
+
+static UnreadPick pickUnreadAgent(const PsRow& w) {
+  UnreadPick pick;
+  auto recency = [](const PsAgent& a) { return a.activity.sortAt > 0 ? a.activity.sortAt : a.updatedAt; };
+  const PsAgent* best = nullptr;
+  long long bestT = -1;
+  // 1. Explicit activity.unread from Orca; newest sortAt (fallback updatedAt) wins.
+  for (const auto& a : w.agents) {
+    if (!(a.activity.hasUnread && a.activity.unread)) continue;
+    long long t = recency(a);
+    if (!best || t > bestT) {
+      best = &a;
+      bestT = t;
+    }
+  }
+  if (best) {
+    pick.agent = best;
+    pick.basis = L"activity.unread";
+    return pick;
+  }
+  // 2. No explicit unread flag: match w.preview against the agent's texts.
+  if (!trim(w.preview).empty()) {
+    for (const auto& a : w.agents) {
+      bool hit = previewMatches(w.preview, a.lastAssistantMessage) ||
+                 previewMatches(w.preview, a.botLatestRequestText) || previewMatches(w.preview, a.prompt);
+      if (!hit) continue;
+      long long t = recency(a);
+      if (!best || t > bestT) {
+        best = &a;
+        bestT = t;
+      }
+    }
+    if (best) {
+      pick.agent = best;
+      pick.basis = L"preview";
+      return pick;
+    }
+  }
+  // 3. Fall back to the most recently updated non-working agent (done/waiting/blocked).
+  for (const auto& a : w.agents) {
+    if (a.state == L"working") continue;
+    long long t = recency(a);
+    if (!best || t > bestT) {
+      best = &a;
+      bestT = t;
+    }
+  }
+  if (best) {
+    pick.agent = best;
+    pick.basis = L"recent-nonworking";
+    return pick;
+  }
+  // 4. Last resort: the most recently updated agent regardless of state.
+  for (const auto& a : w.agents) {
+    long long t = recency(a);
+    if (!best || t > bestT) {
+      best = &a;
+      bestT = t;
+    }
+  }
+  if (best) {
+    pick.agent = best;
+    pick.basis = L"recent-any";
+  }
+  return pick;
+}
 
 // =====================================================================
 // Poll threads
@@ -622,19 +745,9 @@ static DWORD WINAPI fastPollThread(LPVOID) {
         if (workspaceTitle.empty()) {
           workspaceTitle = (!w.branch.empty() && w.branch != L"HEAD") ? w.branch : (w.repo.empty() ? L10(L"工作区", L"Workspace") : w.repo);
         }
-        // best chat session for precise local tab jumps
-        std::wstring bestSession;
-        long long bestScore = -1;
-        for (const auto& a : w.agents) {
-          if (a.orcaSessionId.empty()) continue;
-          long long score = a.updatedAt;
-          if (a.state == L"working") score += (1LL << 50);
-          if (a.state == L"blocked" || a.state == L"waiting") score += (1LL << 49);
-          if (score > bestScore) {
-            bestScore = score;
-            bestSession = a.orcaSessionId;
-          }
-        }
+        // Best chat session that owns this workspace's unread state.
+        UnreadPick up = pickUnreadAgent(w);
+        const PsAgent* hit = up.agent;
 
         for (size_t j = 0; j < w.agents.size(); j++) {
           const auto& a = w.agents[j];
@@ -663,13 +776,30 @@ static DWORD WINAPI fastPollThread(LPVOID) {
           u.botId = botId;
           u.bot = botName;
           u.env = env;
-          u.displayName = workspaceTitle;
+          u.workspaceName = workspaceTitle;
           u.repo = w.repo;
-          u.preview = firstLine(w.preview);
+          std::wstring title;
+          if (hit) {
+            const std::wstring* cands[] = {&hit->activity.title, &hit->taskTitle, &hit->conversationName,
+                                           &hit->displayName};
+            for (const std::wstring* c : cands) {
+              if (!trim(*c).empty()) {
+                title = firstLine(*c, 80);
+                break;
+              }
+            }
+          }
+          if (title.empty()) title = firstLine(workspaceTitle, 80);
+          u.title = title;
+          std::wstring preview = firstLine(w.preview);
+          if (preview.empty() && hit) preview = firstLine(hit->lastAssistantMessage);
+          if (preview.empty() && hit) preview = firstLine(hit->botLatestRequestText);
+          u.preview = preview;
           u.status = !w.sidebarStatus.empty() ? w.sidebarStatus : w.status;
           u.worktreeId = w.worktreeId;
           u.workspaceKind = w.workspaceKind;
-          u.sessionId = bestSession;
+          u.sessionId = hit ? hit->orcaSessionId : L"";
+          u.pickBasis = up.basis.empty() ? L"workspace" : up.basis;
           u.lastActivityAt = w.lastActivityAt;
           unread.push_back(std::move(u));
         }
@@ -768,6 +898,28 @@ static DWORD WINAPI fastPollThread(LPVOID) {
     std::sort(unread.begin(), unread.end(), [](const UnreadRow& a, const UnreadRow& b) {
       return a.lastActivityAt > b.lastActivityAt;
     });
+    // Diagnostic: log unread attribution only when the unread set/pick changes (no per-poll spam).
+    {
+      static std::wstring lastUnreadSig;
+      static bool unreadSigInit = false;
+      std::wstring sig;
+      for (const auto& u : unread) {
+        sig += u.key + L"|" + u.sessionId + L"|" + u.title + L"|" + u.pickBasis + L"\n";
+      }
+      if (!unreadSigInit || sig != lastUnreadSig) {
+        unreadSigInit = true;
+        lastUnreadSig = sig;
+        if (unread.empty()) {
+          logLine(L"unread pick none");
+        } else {
+          for (const auto& u : unread) {
+            std::wstring sid = u.sessionId.size() > 8 ? u.sessionId.substr(0, 8) : u.sessionId;
+            logLine(L"unread pick ws=" + firstLine(u.workspaceName, 40) + L" sid=" + (sid.empty() ? L"-" : sid) +
+                    L" title=" + firstLine(u.title, 60) + L" basis=" + u.pickBasis);
+          }
+        }
+      }
+    }
     std::stable_sort(bots.begin(), bots.end(), [](const Bot& a, const Bot& b) {
       bool al = a.env == L"local", bl = b.env == L"local";
       if (al != bl) return al;
@@ -1011,7 +1163,7 @@ static DWORD WINAPI archivePollThread(LPVOID) {
 // UI state, theme, fonts
 // =====================================================================
 
-enum PageId { PAGE_OVERVIEW = 0, PAGE_NEEDS = 1, PAGE_UNREAD = 2, PAGE_WORKING = 3, PAGE_BOTS = 4, PAGE_COUNT = 5 };
+enum PageId { PAGE_OVERVIEW = 0, PAGE_NEEDS = 1, PAGE_WORKING = 2, PAGE_BOTS = 3, PAGE_COUNT = 4 };
 
 struct UiState {
   bool loaded = false;
@@ -1057,6 +1209,9 @@ static int g_contentH = 0, g_maxScroll = 0, g_scrollY = 0;
 static int g_clientW = 0, g_clientH = 0;
 static int g_dpi = 96;
 static int g_page = PAGE_OVERVIEW;
+static int g_overviewExpanded = 0;  // bitmask of overview sections expanded inline (in-memory only)
+static int overviewSectionBit(int section) { return (section >= 1 && section <= 4) ? (1 << (section - 1)) : 0; }
+static bool overviewSectionExpanded(int section) { return (g_overviewExpanded & overviewSectionBit(section)) != 0; }
 static int g_needsSeg = 0;      // 0 = 待处理, 1 = 留档
 static int g_archiveFilter = 0;  // 0 all, 1 needs_you, 2 in_progress, 3 waiting, 4 done, 5 canceled
 static std::vector<std::pair<int, int>> g_chipRanges;
@@ -1087,6 +1242,7 @@ static ULONGLONG g_toastUntil = 0;
 static std::wstring g_notify;
 static ULONGLONG g_notifyUntil = 0;
 static int g_notifyTargetPage = -1;
+static bool g_notifyOpenUnread = false;  // banner targets overview with the unread section expanded
 static RECT g_notifyRect{0, 0, 0, 0};
 static RECT g_arcPillRect{0, 0, 0, 0};
 static int g_tickCount = 0;
@@ -1855,7 +2011,7 @@ static void RebuildLayout() {
   }
   std::vector<UnreadRow> unread;
   for (const auto& u : unreadAll) {
-    if (matches({&u.displayName, &u.preview, &u.repo, &u.bot, &u.env})) unread.push_back(u);
+    if (matches({&u.title, &u.workspaceName, &u.preview, &u.repo, &u.bot, &u.env})) unread.push_back(u);
   }
   std::vector<Bot> bots;
   for (const auto& b : botsAll) {
@@ -1978,45 +2134,53 @@ static void RebuildLayout() {
       push(UiRow::QuietCard, L"quietcard", -1, 0, S(70) + S(10));
     }
 
+    auto pushMore = [&](int section, size_t count) {
+      push(UiRow::More, L"more:" + std::to_wstring(section), section, (int)count, S(30));
+    };
+
     if (busy) {
-      // --- needs preview ---
+      // --- needs (preview 2, or all when expanded) ---
       push(UiRow::Sec, L"sec:1", 1, (int)g_needsVisible.size(), S(34));
-      size_t shown = 0;
-      for (size_t i = 0; i < g_needsVisible.size() && shown < 2; i++, shown++) {
+      bool expNeeds = overviewSectionExpanded(1);
+      size_t limit = expNeeds ? g_needsVisible.size() : 2;
+      for (size_t i = 0; i < g_needsVisible.size() && i < limit; i++) {
         push(UiRow::Need, g_needsVisible[i].key, (int)i, 0, needH + cardGap);
       }
       if (g_needsVisible.empty()) push(UiRow::Quiet, L"q:1", -1, 1, S(30));
-      else push(UiRow::More, L"more:1", PAGE_NEEDS, (int)g_needsVisible.size(), S(30));
+      else pushMore(1, g_needsVisible.size());
 
-      // --- unread preview ---
+      // --- unread (preview 2, or all when expanded) ---
       push(UiRow::Sec, L"sec:2", 2, (int)g_unreadVisible.size(), S(34));
-      shown = 0;
-      for (size_t i = 0; i < g_unreadVisible.size() && shown < 2; i++, shown++) {
+      bool expUnread = overviewSectionExpanded(2);
+      limit = expUnread ? g_unreadVisible.size() : 2;
+      for (size_t i = 0; i < g_unreadVisible.size() && i < limit; i++) {
         push(UiRow::Unread, g_unreadVisible[i].key, (int)i, 0, unreadH + cardGap);
       }
       if (g_unreadVisible.empty()) push(UiRow::Quiet, L"q:2", -1, 2, S(30));
-      else push(UiRow::More, L"more:2", PAGE_UNREAD, (int)g_unreadVisible.size(), S(30));
+      else pushMore(2, g_unreadVisible.size());
 
-      // --- working preview ---
+      // --- working (preview 2, or all when expanded) ---
       int workingTabs = (int)g_workTabsVisible.size();
       push(UiRow::Sec, L"sec:3", 3, workingTabs, S(34));
-      shown = 0;
-      for (size_t i = 0; i < g_workTabsVisible.size() && shown < 2; i++, shown++) {
+      bool expWorking = overviewSectionExpanded(3);
+      limit = expWorking ? g_workTabsVisible.size() : 2;
+      for (size_t i = 0; i < g_workTabsVisible.size() && i < limit; i++) {
         const TabCard& c = g_workTabsVisible[i];
         push(UiRow::TabCard, L"wc:" + c.key, (int)i, 0, tabCardHeight(c.lines) + S(8));
       }
       if (g_workTabsVisible.empty()) push(UiRow::Quiet, L"q:3", -1, 3, S(30));
-      else push(UiRow::More, L"more:3", PAGE_WORKING, workingTabs, S(30));
+      else pushMore(3, g_workTabsVisible.size());
     }
 
-    // --- bots preview (always) ---
+    // --- bots preview (always; preview 3, or all when expanded) ---
     push(UiRow::Sec, L"sec:4", 4, (int)g_botsVisible.size(), S(34));
-    size_t shownBots = 0;
-    for (size_t i = 0; i < g_botsVisible.size() && shownBots < 3; i++, shownBots++) {
+    bool expBots = overviewSectionExpanded(4);
+    size_t botLimit = expBots ? g_botsVisible.size() : 3;
+    for (size_t i = 0; i < g_botsVisible.size() && i < botLimit; i++) {
       push(UiRow::BotRow, L"bot:" + g_botsVisible[i].env + L"|" + g_botsVisible[i].id, (int)i, 0, S(34));
     }
     if (g_botsVisible.empty()) push(UiRow::Quiet, L"q:5", -1, 5, S(30));
-    else push(UiRow::More, L"more:4", PAGE_BOTS, (int)g_botsVisible.size(), S(30));
+    else pushMore(4, g_botsVisible.size());
   } else if (g_page == PAGE_NEEDS) {
     push(UiRow::Seg, L"seg", g_needsSeg, 0, S(30) + S(10));
     if (g_needsSeg == 0) {
@@ -2035,11 +2199,6 @@ static void RebuildLayout() {
         else push(UiRow::EmptyState, L"empty:6", -1, 6, S(180));
       }
     }
-  } else if (g_page == PAGE_UNREAD) {
-    for (int i = 0; i < (int)g_unreadVisible.size(); i++) {
-      push(UiRow::Unread, g_unreadVisible[(size_t)i].key, i, 0, unreadH + cardGap);
-    }
-    if (g_unreadVisible.empty()) push(UiRow::EmptyState, L"empty:2", -1, 2, S(180));
   } else if (g_page == PAGE_WORKING) {
     push(UiRow::WorkSeg, L"workseg", g_workSeg, 0, S(30) + S(10));
     if (g_workSeg == 0) {
@@ -2109,8 +2268,8 @@ static int listPageStep() {
 // =====================================================================
 
 static const wchar_t* tabLabel(int i) {
-  static const wchar_t* zh[PAGE_COUNT] = {L"总览", L"需要我", L"未读", L"工作中", L"Bots"};
-  static const wchar_t* en[PAGE_COUNT] = {L"Overview", L"Needs", L"Unread", L"Working", L"Bots"};
+  static const wchar_t* zh[PAGE_COUNT] = {L"总览", L"需要我", L"工作中", L"Bots"};
+  static const wchar_t* en[PAGE_COUNT] = {L"Overview", L"Needs", L"Working", L"Bots"};
   return g_lang == 1 ? en[i] : zh[i];
 }
 
@@ -2135,7 +2294,6 @@ static int tabAt(int x, int y, const Metrics& m) {
 static int tabCount(int page) {
   switch (page) {
     case PAGE_NEEDS: return g_countNeeds;
-    case PAGE_UNREAD: return g_countUnread;
     case PAGE_WORKING: return g_countWorking;
     case PAGE_BOTS: return g_countBots;
     default: return -1;
@@ -2145,7 +2303,6 @@ static int tabCount(int page) {
 static COLORREF tabAccent(int page) {
   switch (page) {
     case PAGE_NEEDS: return g_th.amber;
-    case PAGE_UNREAD: return g_th.blue;
     case PAGE_WORKING: return g_th.green;
     default: return g_th.muted;
   }
@@ -2291,12 +2448,14 @@ static void paintRow(HDC dc, const UiRow& r, int y, const Metrics& m) {
     }
     case UiRow::More: {
       bool hover = r.key == g_hoverKey;
-      std::wstring label = L10(L"查看全部 ", L"View all ") + std::to_wstring(r.sub);
+      bool exp = overviewSectionExpanded(r.index);
+      std::wstring label = exp ? L10(L"收起", L"Collapse")
+                               : (L10(L"查看全部 ", L"View all ") + std::to_wstring(r.sub));
       int tw = textW(dc, label, g_fItemSub);
       RECT tr{m.pad + S(2), y, m.pad + S(2) + tw + S(4), y + S(28)};
       drawText(dc, label, tr, g_fItemSub, hover ? g_th.text : g_th.muted, DT_SINGLELINE | DT_VCENTER | DT_LEFT);
       RECT gr{m.pad + S(2) + tw + S(6), y, m.pad + S(2) + tw + S(24), y + S(28)};
-      drawGlyph(dc, L"\uE76C", gr, hover ? g_th.text : g_th.muted);
+      drawGlyph(dc, exp ? L"\uE70D" : L"\uE76C", gr, hover ? g_th.text : g_th.muted);
       break;
     }
     case UiRow::Need: {
@@ -2414,7 +2573,7 @@ static void paintRow(HDC dc, const UiRow& r, int y, const Metrics& m) {
       std::wstring ago = formatAgo(u.lastActivityAt);
       int aw = textW(dc, ago, g_fMeta);
       RECT rt{card.left + S(26), card.top + S(6), card.right - S(12) - (aw > 0 ? aw + S(8) : 0), card.top + S(26)};
-      drawText(dc, u.displayName, rt, g_fItemTitle, g_th.text, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
+      drawText(dc, u.title, rt, g_fItemTitle, g_th.text, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
       if (!ago.empty()) {
         RECT ra{card.right - S(12) - aw - S(2), card.top + S(6), card.right - S(12), card.top + S(26)};
         drawText(dc, ago, ra, g_fMeta, g_th.dim, DT_SINGLELINE | DT_VCENTER | DT_RIGHT);
@@ -2547,7 +2706,6 @@ static void paintRow(HDC dc, const UiRow& r, int y, const Metrics& m) {
       } else {
         switch (r.sub) {
           case 1: title = L10(L"没有需要你决定的事", L"Nothing needs your decision"); hint = L10(L"Orca 里有等你确认的条目时会出现在这里", L"Items waiting for you in Orca show up here"); break;
-          case 2: title = L10(L"没有未读消息", L"No unread messages"); hint = L10(L"Bot 发来的新回复会出现在这里", L"New replies from Bots will show up here"); break;
           case 3: title = L10(L"现在没有正在工作的 Agent", L"No agents working right now"); hint = L10(L"Agent 开始工作后，可从卡片直接跳到对应标签页", L"Once an agent starts working, click its card to jump to the tab"); break;
           case 5: title = L10(L"留档还是空的", L"No archived items yet"); hint = L10(L"Bot 的已完成、已取消等条目会归档到这里", L"Done, cancelled and other closed items from Bots will be archived here"); break;
           case 6: title = L10(L"没有符合条件的留档", L"No archived items match"); hint = L10(L"换个状态筛选试试", L"Try another status filter"); break;
@@ -3083,7 +3241,12 @@ static void loadPageState() {
     JValue j;
     if (parseJson(utf8ToWide(std::string(buf, n)), j)) {
       int p = (int)j.getNum(L"page", 0);
-      if (p >= 0 && p < PAGE_COUNT) g_page = p;
+      // Migrate old 5-tab indexes: 2 (Unread, removed) -> Overview; 3 (Working) -> 2; 4 (Bots) -> 3.
+      if (p == 2) p = PAGE_OVERVIEW;
+      else if (p == 3) p = PAGE_WORKING;
+      else if (p == 4) p = PAGE_BOTS;
+      if (p < 0 || p >= PAGE_COUNT) p = PAGE_OVERVIEW;
+      g_page = p;
       g_collapsed = j.getNum(L"collapsed", 0) != 0;
       g_dnd = j.getNum(L"dnd", 0) != 0;
       g_soundOn = j.getNum(L"sound", 0) != 0;
@@ -3125,6 +3288,7 @@ static void switchPage(int p) {
   bool hadQuery = !g_query.empty();
   if (!changed && !hadQuery) return;
   g_page = p;
+  g_overviewExpanded = 0;  // overview sections collapse back to previews on page switch
   if (changed && p == PAGE_WORKING) g_workSeg = 0;
   if (hadQuery) {
     clearSearch();
@@ -3137,6 +3301,15 @@ static void switchPage(int p) {
   RebuildLayout();
   if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
   logLine(L"page " + std::to_wstring(p));
+}
+
+// Overview "Unread N" tile / mini-strip envelope / unread notification: stay on or return to
+// Overview and expand the unread section inline when there is something unread.
+static void openOverviewUnread() {
+  if (g_page != PAGE_OVERVIEW || !g_query.empty()) switchPage(PAGE_OVERVIEW);
+  if (g_countUnread > 0) g_overviewExpanded |= overviewSectionBit(2);
+  RebuildLayout();
+  if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
 }
 
 static std::wstring findBotId(const std::wstring& env, const std::wstring& bot) {
@@ -3303,13 +3476,18 @@ static void handleRowClick(const UiRow& r, int x, int y, const Metrics& m) {
     case UiRow::Tiles: {
       int ti = tileAt(x, m);
       if (ti == 0) switchPage(PAGE_NEEDS);
-      else if (ti == 1) switchPage(PAGE_UNREAD);
+      else if (ti == 1) openOverviewUnread();
       else if (ti == 2) switchPage(PAGE_WORKING);
       break;
     }
-    case UiRow::More:
-      switchPage(r.index);
+    case UiRow::More: {
+      int bit = overviewSectionBit(r.index);
+      if (!bit) return;
+      g_overviewExpanded ^= bit;
+      RebuildLayout();
+      if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
       break;
+    }
     case UiRow::Need: {
       if (r.index < 0 || r.index >= (int)g_needsVisible.size()) return;
       const NeedItem& it = g_needsVisible[(size_t)r.index];
@@ -3394,7 +3572,7 @@ static void handleRowClick(const UiRow& r, int x, int y, const Metrics& m) {
       // does not disappear/reflow right under the pointer after a click.
       g_selectedKey = r.key;
       InvalidateRect(g_hwnd, nullptr, FALSE);
-      startOpenJob(L"unread " + u.displayName, std::move(steps));
+      startOpenJob(L"unread " + (!u.title.empty() ? u.title : u.workspaceName), std::move(steps));
       break;
     }
     case UiRow::BotRow: {
@@ -3467,6 +3645,7 @@ static void dismissNotify() {
   g_notify.clear();
   g_notifyUntil = 0;
   g_notifyTargetPage = -1;
+  g_notifyOpenUnread = false;
   g_notifyRect = {0, 0, 0, 0};
   stopFlash();
 }
@@ -3822,7 +4001,7 @@ static void applySnapshot() {
     }
     for (const auto& u : s.unread) {
       if (!oldUnread.count(u.key)) {
-        newUnread.push_back(!u.displayName.empty() ? u.displayName : (!u.bot.empty() ? u.bot : u.env));
+        newUnread.push_back(!u.title.empty() ? u.title : (!u.workspaceName.empty() ? u.workspaceName : (!u.bot.empty() ? u.bot : u.env)));
       }
     }
     if ((!newNeeds.empty() || !newUnread.empty()) && !g_dnd) {
@@ -3842,7 +4021,8 @@ static void applySnapshot() {
       }
       g_notify = msg;
       g_notifyUntil = GetTickCount64() + 8000;
-      g_notifyTargetPage = !newNeeds.empty() ? PAGE_NEEDS : PAGE_UNREAD;
+      g_notifyTargetPage = !newNeeds.empty() ? PAGE_NEEDS : PAGE_OVERVIEW;
+      g_notifyOpenUnread = newNeeds.empty();
       logLine(L"notify " + msg);
       FLASHWINFO fwi{};
       fwi.cbSize = sizeof(fwi);
@@ -3908,7 +4088,7 @@ static void reloadAppearance() {
 static LRESULT CALLBACK EditProc(HWND h, UINT msg, WPARAM wParam, LPARAM lParam) {
   if (msg == WM_KEYDOWN) {
     bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-    if (ctrl && wParam >= '1' && wParam <= '5') {
+    if (ctrl && wParam >= '1' && wParam <= '4') {
       switchPage((int)(wParam - '1'));
       return 0;
     }
@@ -4260,10 +4440,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         GetClientRect(hwnd, &crc);
         int bi = miniBlockAt(x, y, crc.right);
         toggleCollapsed();
-        if (bi >= 0) {
-          static const int pages[3] = {PAGE_NEEDS, PAGE_UNREAD, PAGE_WORKING};
-          switchPage(pages[bi]);
-        }
+        if (bi == 0) switchPage(PAGE_NEEDS);
+        else if (bi == 1) openOverviewUnread();
+        else if (bi == 2) switchPage(PAGE_WORKING);
         return 0;
       }
       RECT rc;
@@ -4272,9 +4451,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
       if (!g_notify.empty() && GetTickCount64() < g_notifyUntil && g_notifyRect.right > g_notifyRect.left &&
           ptIn(g_notifyRect, x, y)) {
         int target = g_notifyTargetPage;
+        bool openUnread = g_notifyOpenUnread;
         dismissNotify();
         if (target == PAGE_NEEDS) g_needsSeg = 0;
-        if (target >= 0 && target < PAGE_COUNT) switchPage(target);
+        if (openUnread) openOverviewUnread();
+        else if (target >= 0 && target < PAGE_COUNT) switchPage(target);
         RebuildLayout();
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
@@ -4407,7 +4588,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         manualRefresh();
         return 0;
       }
-      if (ctrl && wParam >= '1' && wParam <= '5') {
+      if (ctrl && wParam >= '1' && wParam <= '4') {
         switchPage((int)(wParam - '1'));
         return 0;
       }
@@ -4489,6 +4670,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         if (!g_notify.empty() && GetTickCount64() >= g_notifyUntil) {
           g_notify.clear();
           g_notifyTargetPage = -1;
+          g_notifyOpenUnread = false;
           g_notifyRect = {0, 0, 0, 0};
           need = true;
         }

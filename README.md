@@ -8,7 +8,7 @@ A native C++ Win32 panel docked to the left edge of the screen, showing live Orc
 
 ## Features
 
-- Pages: Overview, Needs You (pending + archived items), Unread, Working, Bots.
+- Pages: Overview, Needs You (pending + archived items), Working, Bots.
 - Working: `Working | Done` capsule tabs; one card per tab (status mark, title, latest reply, Agent icon + Bot); Done covers the last 3/7/14/30 days.
 - Click any card to jump and wake Orca.
 - Global search, keyboard navigation, reminders, status bar.
